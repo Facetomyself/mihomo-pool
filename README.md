@@ -15,6 +15,14 @@
 > **AI 助手用：** 本仓库自带一份技能说明 [skills/mihomo-pool/SKILL.md](skills/mihomo-pool/SKILL.md)，
 > 用一句话讲清"这个工具解决什么问题、怎么用、真实机场有哪些坑"。把它加进你的 skills 目录即可被自动加载。
 
+## 当前开发版与运行入口
+
+- [运行维护](RUNTIME.md)：常驻内核、用户服务、CLI / Go / Python 共用端口、迁移、回滚。
+- [验证与本地构建](RELEASING.md) · [性能基线](BENCHMARKS.md) · [Python API](python/README.md)。旧版下载包不包含本分支新增接口。
+- 推荐 `python3 scripts/embedded.py build -o ./mihomo-pool ./cmd/mihomo-pool`。脚本锁定 **Mihomo v1.19.34**，在临时目录应用可审计同步修正，不改模块缓存。直接 `-tags embedded` 仍可用于原版对照，但不含内核竞态修正。
+- `start -sub-file … -secret-file … -ready-file …` 启动。`serve`、`call`、`batch` 附加时用 `-no-kernel -ready-file … -secret-file …`；`nodes/status/health` 使用同一对文件。不要把实际 URL、控制口令放进启动参数或提交到仓库。
+- 用 `batch -stream -window 64` 增量输入 JSON 数组、JSONL 或 URL 行。输出按完成顺序；显式 ID 原样保留，应由调用方保证唯一。收集模式保持输入序。Python `imap` 按完成顺序迭代，`map` 返回有序列表，`gather` 保持一次性投递语义。不要用 `gather` 或收集模式估算流式内存。
+
 ## 为什么不是"单端口 + 切 selector"
 
 mihomo 的 `mixed-port` 只有一套规则和一个 `GLOBAL` selector。用 `PUT /proxies/GLOBAL` 切节点时，切换是**全局状态**：请求 A 正在用香港节点，请求 B 一进来切到日本，A 的连接就被连带影响。高并发下这种争用不可接受。
@@ -35,7 +43,7 @@ listeners:
     proxy: us-1
 ```
 
-于是 N 个节点就是 N 个本地端口，`socks5://127.0.0.1:17900` 永远走 `hk-1`，互不牵扯。分发器只需把请求发到对应端口，不需要和内核的控制面抢状态。
+于是 N 个节点就是 N 个本地端口，此配置下 `socks5://127.0.0.1:17900` 走 `hk-1`，互不牵扯。分发器只需把请求发到对应端口，不需要和内核的控制面抢状态。
 
 ## 两种构建：lite 与 full
 
@@ -43,14 +51,14 @@ listeners:
 
 | | **lite**（默认） | **full / embedded** |
 |---|---|---|
-| 构建 | `go build ./cmd/mihomo-pool` | `go build -tags embedded ./cmd/mihomo-pool` |
+| 构建 | `go build ./cmd/mihomo-pool` | `python3 scripts/embedded.py build ./cmd/mihomo-pool` |
 | 内核 | 外部 mihomo 二进制 | **链接进本进程** |
 | 需要装 mihomo | 是（55 MB） | **否** |
 | 单文件体积 | 8.9 MB | 58–61 MB |
 | 启动耗时 | 100 ms–2 s | **17 ms** |
 | 崩溃影响 | 只死内核，可自动重启 | 主进程一起挂 |
 | geodata | 内核 `-d` 目录自带 | **go:embed 打进二进制**，首次启动释放 |
-| 依赖模块 | 1 个（yaml.v3） | 171 个 |
+| 依赖模块 | 不链接内核 | 包含内核依赖 |
 
 发布页同时提供两种产物：`mihomo-pool_*`（lite）和 `mihomo-pool-embedded_*`（full）。
 
@@ -73,14 +81,14 @@ listeners:
 编译一次即可，用法与 lite 完全一致：
 
 ```bash
-go build -tags embedded -o /usr/local/bin/mihomo-pool ./cmd/mihomo-pool
+python3 scripts/embedded.py build -o ./mihomo-pool ./cmd/mihomo-pool
 
 # 不需要装 mihomo，也不需要 -bin
-mihomo-pool health -sub "https://airport.example/..."
-mihomo-pool serve -sub "..." -workers 64
+./mihomo-pool health -sub-file /path/to/subscription.url
+./mihomo-pool serve -sub-file /path/to/subscription.url -workers 64
 ```
 
-`mihomo-pool version` 会显示 `1.0.0`，`status` 里 `backend=embedded`。
+`version` 的 `build=full` 表示内嵌版；`kernel_module` 是链接模块版本，`status.version` 来自实际控制面。
 
 ### 内嵌版的技术要点
 
@@ -135,7 +143,7 @@ executor.Shutdown()
 
 ## 安装
 
-### 预编译二进制（推荐）
+### 历史预编译二进制（仅适用对应标签）
 
 从 [Releases](https://github.com/Facetomyself/mihomo-pool/releases) 下载对应平台：
 
@@ -261,7 +269,7 @@ func main() {
 
 两条路线，按需求选：
 
-### 交给内核对拉（推荐）
+### 交给内核对拉（不用于独立端口派发）
 
 ```go
 providers := []mihomopool.ProviderSpec{
@@ -309,15 +317,14 @@ pool.SetStrategy(mihomopool.StrategyLeastInflight) // 默认：最少在飞 → 
 - 失败惩罚：每次失败 +800，最近 30s 内失败再 +600
 - 在飞负载：每个在飞 +20
 
-分数 ≥ 3000 判为不健康，不进入候选。连续失败 3 次的节点会被踢出候选，靠 `CheckHealth` 或时间推移恢复。
+分数用于排序，不因负载或高延迟直接判死。请求连续失败计数和测速失败是不同信号。单次目标错误不等于代理失效。
 
 ## 执行器语义
 
-- **受控并发**：固定数量 worker 消费任务队列，不会因为提交 10 万个请求而起 10 万个 goroutine
-- **单节点限流**：`PerNode` 上限到了，该节点从候选里剔除，返回"在飞已满"而不是无限排队（避免把内核连接池压垮）
-- **失败换节点**：5xx 视为节点故障，换节点重试；4xx 是请求本身的问题，直接返回
-- **重试放宽**：第一次失败后节点被降权，重试轮会在"健康节点为空"时回落到全部存活节点，避免只有一个节点时重试形同虚设
-- **传输层复用**：同一个代理地址只建一个 `http.Transport`，连接池不碎片化
+- `Do`、`Submit`、`ForEach`、`RunAsync` 共享执行预算。队列与单节点名额有上限；全部占满时等待可用名额，调用者应给总操作设置 context 截止时间。`Timeout` 是单次网络请求的超时，不是总排队时限。
+- `ForEach` 在调用方串行回调，`RunAsync` 通过有界通道交付，提前放弃消费时取消 context。关闭拒绝新任务并取消在途请求。独立客户端的限制不跨进程共享。
+- 5xx 可按配置换节点重试；502/504 计网关错误，4xx 不重试。重试可能重放正文，非幂等操作请禁用。默认禁止直连；即使显式允许，也不因路由清单错误、节点筛选不符、容量已满或 HTTP 响应而直连。
+- 每个代理地址复用传输层；路由变更时清空旧连接池。无专属端口的 provider 节点仅展示，不能冒充指定出口。
 
 ## 请求与响应
 
@@ -362,7 +369,7 @@ for _, d := range h.Detail {
 | 重载 | `SIGHUP` 发给进程组 | 无等价信号，走控制面 `PUT /configs` |
 | 二进制名 | `mihomo` | `mihomo.exe` |
 | 工作目录 | `os.UserCacheDir()/mihomo-pool` | 同左（回落到 `%LOCALAPPDATA%`） |
-| 配置落盘 | 写临时文件再 rename | 目标被占用时先删再 rename |
+| 配置落盘 | 写临时文件再 rename | 原子替换失败时保留原文件 |
 
 二进制搜索链（`Options.Binary` 为空时）：
 
@@ -580,7 +587,7 @@ mihomo-pool subpool list -file subs.json -refresh
 它们和某个真节点**连接参数完全相同**（同 server、同 port、同 uuid），只是换了名字。
 当成节点用会：白占端口、测速后可能排到前面抢走真节点流量、让节点数失真。
 
-模块默认按连接指纹去重 + 按关键词识别，`ParseSubscription` 输出 40 个而非 46 个。
+`ParseSubscription` 保留重复和信息条目。`FetchSubscription`、`ParseSubscriptionWithOptions` 和 `ParseSubscriptionWithReport` 默认清洗；后者区分原始数、信息项、重复项、不支持项和保留数。身份参数保留大小写，嵌套传输字段参与去重。不自动跟随外部 provider。
 需要保留时：
 
 ```go
@@ -603,6 +610,10 @@ level=fatal msg="Parse config error: listener out-______01_CTCU_0_1x is the dupl
 
 现在 listener 名追加稳定哈希后缀（`out-______01_CTCU_0_1x-3f2a91b4`），保证唯一且重载后不变。
 
+## 验证基线
+
+Linux ARM64，Ubuntu 24.04.4，Go 1.26.4，Python 3.12.3，curl 8.5.0 / OpenSSL 3.0.13。性能数据仅限合成回环和本地 HTTP 桩，不是特定供应商的公网速度。见 [基准及命令](BENCHMARKS.md)。
+
 ## 测试
 
 ```bash
@@ -620,5 +631,5 @@ MIHOMO_POOL_INTEGRATION=1 go test -race -run TestIntegration -v ./...
 
 - `listeners[n].proxy` 需要 mihomo v1.18+，集成测试在 v1.19.34 上验证通过
 - provider 订阅节点没有独立端口，高并发下只能走共享端口 + selector，存在全局争用
-- `Options.BasePort` 到 `BasePort+N-1` 必须全部空闲；本库不自动探测，冲突会让内核启动失败并在错误里带日志尾部
+- `Options.BasePort` 到 `BasePort+N-1` 必须全部空闲；分配前检查占用，重载和重启后保留已分配端口，撤销的端口不立即重复使用
 - DNS 段给了一份 fake-ip 的保守默认，机场自带的 DNS 配置不会生效（本库只写 `proxy-providers`，不整包拷贝订阅）

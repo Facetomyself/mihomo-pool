@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec "$HOME/.local/bin/mihomo-pool" -ready-file "$HOME/.local/share/mihomo-pool/run/ready.json" -secret-file "$HOME/.config/mihomo-pool/controller.key" "$@"

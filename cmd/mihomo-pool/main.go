@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -58,7 +59,7 @@ const protocolVersion = 1
 // 后者是 Python 客户端与多数命令行习惯，必须都支持。
 var globalFlagNames = map[string]bool{
 	"bin": true, "dir": true, "socks": true, "api": true, "base": true,
-	"secret": true, "allow-lan": true, "log-level": true,
+	"secret-file": true, "ready-file": true, "sub-file": true, "secret": true, "allow-lan": true, "log-level": true,
 }
 
 // splitGlobalArgs 把子命令之前的全局参数搬到子命令之后。
@@ -129,8 +130,8 @@ func main() {
 		os.Exit(runSubpool(args))
 	case "version", "-v", "--version":
 		emit(map[string]any{
-			"ok":            true,
-			"cli_version":   cliVersion(),
+			"ok":          true,
+			"cli_version": cliVersion(), "kernel_module": kernelModule(), "kernel_sync": mihomopool.KernelSyncBuild,
 			"build":         buildFlavor(),
 			"protocol":      protocolVersion,
 			"lib_version":   mihomopool.Version,
@@ -206,19 +207,23 @@ func fail(msg string, extra map[string]any) int {
 
 // commonFlags 是各子命令共享的 Options 参数。
 type commonFlags struct {
-	bin      string
-	dir      string
-	socks    int
-	api      int
-	base     int
-	secret   string
-	allowLAN bool
-	logLevel string
+	readyFile, secretFile, subFile string
+	bin                            string
+	dir                            string
+	socks                          int
+	api                            int
+	base                           int
+	secret                         string
+	allowLAN                       bool
+	logLevel                       string
 }
 
 // bind 把参数注册到 FlagSet。
 func (c *commonFlags) bind(fs *flag.FlagSet) {
 	d := mihomopool.DefaultOptions()
+	fs.StringVar(&c.readyFile, "ready-file", "", "private route manifest (write on start, read on attach)")
+	fs.StringVar(&c.secretFile, "secret-file", "", "controller credential file (0600)")
+	fs.StringVar(&c.subFile, "sub-file", "", "subscription URL file (0600)")
 	fs.StringVar(&c.bin, "bin", "", "mihomo 可执行文件路径")
 	fs.StringVar(&c.dir, "dir", "", "工作目录")
 	fs.IntVar(&c.socks, "socks", d.SocksPort, "共享端口")
@@ -232,6 +237,8 @@ func (c *commonFlags) bind(fs *flag.FlagSet) {
 // toOptions 转成库选项。
 func (c *commonFlags) toOptions() mihomopool.Options {
 	o := mihomopool.DefaultOptions()
+	o.ReadyFile = c.readyFile
+	o.SecretFile = c.secretFile
 	o.Binary = c.bin
 	o.WorkDir = c.dir
 	o.SocksPort = c.socks
@@ -288,4 +295,29 @@ func cliVersion() string {
 		return buildVersion
 	}
 	return mihomopool.Version
+}
+
+func resolveSubscription(raw, path string) (string, error) {
+	if path == "" {
+		return raw, nil
+	}
+	if raw != "" {
+		return "", fmt.Errorf("use either -sub or -sub-file")
+	}
+	return mihomopool.ReadPrivateValue(path)
+}
+
+// Report the linked module independently of the upstream /version banner.
+func kernelModule() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, m := range info.Deps {
+			if m.Path == "github.com/metacubex/mihomo" {
+				if m.Replace != nil && !mihomopool.KernelSyncBuild {
+					return m.Replace.Version
+				}
+				return m.Version
+			}
+		}
+	}
+	return ""
 }

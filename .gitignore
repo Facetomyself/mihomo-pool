@@ -21,3 +21,21 @@ _*.log
 # Go 工作区（本地联调时可能生成）
 go.work
 go.work.sum
+
+# Local runtime state belongs outside source control.
+/mihomo-pool
+/mihomo-pool-embedded
+/.runtime/
+*.pcap
+*.pcapng
+*.keylog
+kl_*.log
+*.flow
+*.pem
+*.key
+*.url
+.env*
+ready.json
+config.yaml
+__pycache__/
+venv/

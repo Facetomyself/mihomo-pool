@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math/rand"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,7 +97,7 @@ func (d *Dispatcher) Pick(candidates []*Node, key string) (*Node, error) {
 	case StrategyLowestLatency:
 		best := alive[0]
 		for _, n := range alive[1:] {
-			if n.DelayMS > 0 && (best.DelayMS <= 0 || n.DelayMS < best.DelayMS) {
+			if d, prev := n.EffectiveDelayMS(), best.EffectiveDelayMS(); d > 0 && (prev <= 0 || d < prev) {
 				best = n
 			}
 		}
@@ -150,12 +151,18 @@ func max64(a, b int64) int64 {
 
 // Pool 把 Kernel、Control、NodeSet 和 Dispatcher 组合成对外入口。
 type Pool struct {
-	opts   Options
-	kernel *Kernel
-	ctl    *Control
-	nodes  *NodeSet
-	disp   atomic.Pointer[Dispatcher]
-	exec   *Executor
+	lifecycle             sync.Mutex
+	routeMu               sync.RWMutex
+	table                 routeTable
+	attached, routeFailed bool
+	attachedPID           int
+	fileInfo              os.FileInfo
+	opts                  Options
+	kernel                *Kernel
+	ctl                   *Control
+	nodes                 *NodeSet
+	disp                  atomic.Pointer[Dispatcher]
+	exec                  *Executor
 
 	mu        sync.Mutex
 	started   bool
@@ -216,6 +223,10 @@ func (p *Pool) SetStrategy(s Strategy) error {
 // nodes 里的节点各自分到 BasePort+i 的独立端口；
 // providers 里的订阅交给内核对拉，节点名在 Start 之后从控制面同步。
 func (p *Pool) Start(ctx context.Context, nodes []NodeSpec, providers []ProviderSpec) error {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
 	p.mu.Lock()
 	if p.started {
 		p.mu.Unlock()
@@ -223,6 +234,20 @@ func (p *Pool) Start(ctx context.Context, nodes []NodeSpec, providers []Provider
 	}
 	p.mu.Unlock()
 
+	var prev routeTable
+	if p.opts.ReadyFile != "" {
+		r, _, err := readRoutes(p.opts)
+		if err == nil {
+			prev = r.routeTable
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	t, o, err := p.plan(nodes, prev, true)
+	if err != nil {
+		return err
+	}
+	p.kernel.setRouting(o)
 	if err := p.kernel.Start(ctx, nodes, providers); err != nil {
 		return err
 	}
@@ -235,7 +260,14 @@ func (p *Pool) Start(ctx context.Context, nodes []NodeSpec, providers []Provider
 	p.mu.Unlock()
 
 	// 首次同步节点；控制面刚起来时 /proxies 可能还没填充 provider 节点，重试几次
-	if err := p.syncNodes(ctx, 5); err != nil {
+	err = p.verifyTable(ctx, t)
+	if err == nil {
+		err = p.syncNodes(ctx, 5)
+	}
+	if err == nil {
+		err = p.publish(ctx, t)
+	}
+	if err != nil {
 		// 回滚：停掉已启动的内核并复位 started，否则调用方重试 Start
 		// 会撞上 "Pool 已启动" 且内核残留占着端口。
 		sctx, cancel := context.WithTimeout(context.Background(), p.opts.StopTimeout)
@@ -246,6 +278,11 @@ func (p *Pool) Start(ctx context.Context, nodes []NodeSpec, providers []Provider
 		p.mu.Unlock()
 		return fmt.Errorf("mihomo-pool: 内核已起但节点同步失败（已回滚内核）: %w", err)
 	}
+	p.resetExecutor()
+	p.table = t
+	p.attached = false
+	p.fileInfo = nil
+	p.routeFailed = false
 	return nil
 }
 
@@ -278,50 +315,97 @@ func (p *Pool) syncNodes(ctx context.Context, attempts int) error {
 // 非 Windows 走 SIGHUP；Windows 没有等价信号，走控制面 PUT /configs。
 // provider 节点需要重载后重新从控制面同步。
 func (p *Pool) Reload(ctx context.Context, nodes []NodeSpec, providers []ProviderSpec) error {
-	if err := p.kernel.Reload(nodes, providers); err != nil {
-		cfg := p.kernel.Status().ConfigPath
-		if cfg == "" {
-			return err
-		}
-		if e2 := p.ctl.SetConfigPath(ctx, cfg); e2 != nil {
-			return fmt.Errorf("mihomo-pool: 重载失败（信号: %v；控制面: %v）", err, e2)
-		}
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
+	if p.attached || p.table.Generation == 0 || p.routeFailed || !p.Running() {
+		return ErrRouteChanged
 	}
-	p.mu.Lock()
-	p.nodesSpec = nodes
-	p.providers = providers
-	p.mu.Unlock()
-	return p.syncNodes(ctx, 5)
+	next, o, err := p.plan(nodes, p.table, false)
+	if err != nil {
+		return err
+	}
+	if _, _, err = o.renderConfig(nodes, providers); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	old := p.table
+	oldOpts := p.opts
+	oldOpts.marker = old.marker()
+	oldOpts.portPlan = map[string]int{}
+	for _, b := range p.kernel.Bindings() {
+		oldOpts.portPlan[b.Node] = b.Port
+	}
+	if err = p.invalidate(); err != nil {
+		return err
+	}
+	p.exec.clearTransports()
+	if err = p.applyRoutes(ctx, next, o, nodes, providers); err == nil {
+		return nil
+	}
+	rollback, cancel := context.WithTimeout(context.Background(), p.opts.StartTimeout)
+	defer cancel()
+	if restore := p.applyRoutes(rollback, old, oldOpts, p.nodesSpec, p.providers); restore != nil {
+		p.routeFailed = true
+		_ = p.kernel.Stop(rollback)
+		return fmt.Errorf("reload failed: %v; rollback failed: %w", err, restore)
+	}
+	return fmt.Errorf("reload rolled back: %w", err)
 }
 
 // Stop 停止内核。
 func (p *Pool) Stop(ctx context.Context) error {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
 	p.mu.Lock()
 	p.started = false
 	p.mu.Unlock()
 	if p.exec != nil {
 		p.exec.Close()
 	}
-	return p.kernel.Stop(ctx)
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
+	p.routeFailed = true
+	p.ctl.client.CloseIdleConnections()
+	if p.attached {
+		return nil
+	}
+	err := p.invalidate()
+	p.table = routeTable{}
+	return errors.Join(err, p.kernel.Stop(ctx))
 }
 
 // Status 返回整体状态。
 type Status struct {
-	State    ProcessState
-	PID      int
-	Version  string
-	Nodes    int
-	Healthy  int
-	Ports    int
-	Strategy Strategy
-	Config   string
-	LastExit string
-	Restarts int
+	Measured, Untested, Stale, Failed int
+	LastProbe                         ProbeSummary
+	Generation                        uint64
+	State                             ProcessState
+	PID                               int
+	Version                           string
+	Nodes                             int
+	Healthy                           int
+	Ports                             int
+	Strategy                          Strategy
+	Config                            string
+	LastExit                          string
+	Restarts                          int
 }
 
 // Status 汇总状态。
 func (p *Pool) Status(ctx context.Context) Status {
+	p.routeMu.RLock()
+	defer p.routeMu.RUnlock()
 	ks := p.kernel.Status()
+	if p.attached {
+		ks.PID = p.attachedPID
+		if p.checkRoute() == nil {
+			ks.State = StateRunning
+		} else {
+			ks.State = StateStopped
+		}
+	}
 	st := Status{
 		State:    ks.State,
 		PID:      ks.PID,
@@ -332,7 +416,19 @@ func (p *Pool) Status(ctx context.Context) Status {
 	}
 	all := p.nodes.All()
 	st.Nodes = len(all)
+	st.LastProbe = p.nodes.LastProbe()
+	st.Generation = p.table.Generation
 	for _, n := range all {
+		switch n.ProbeState() {
+		case ProbeMeasured:
+			st.Measured++
+		case ProbeUntested:
+			st.Untested++
+		case ProbeStale:
+			st.Stale++
+		case ProbeFailed:
+			st.Failed++
+		}
 		if n.Healthy() {
 			st.Healthy++
 		}
@@ -343,6 +439,8 @@ func (p *Pool) Status(ctx context.Context) Status {
 	if ks.State == StateRunning {
 		if v, err := p.ctl.Version(ctx); err == nil {
 			st.Version = v
+		} else {
+			st.State = StateStopped
 		}
 	}
 	return st
@@ -367,7 +465,7 @@ func (p *Pool) CheckHealth(ctx context.Context, concurrency int) (Health, error)
 	}
 	res := p.nodes.DelayAll(ctx, p.ctl, names, DefaultDelayTestURL, 5*time.Second, concurrency)
 
-	h := Health{State: p.kernel.Status().State, Nodes: len(all)}
+	h := Health{State: p.Status(ctx).State, Nodes: len(all)}
 	h.Detail = res
 	for _, r := range res {
 		if r.OK {
@@ -388,6 +486,11 @@ func (p *Pool) FindNodes(f NodeFilter) []*Node {
 
 // RefreshNodes 从控制面重新同步节点列表。
 func (p *Pool) RefreshNodes(ctx context.Context) error {
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
+	if p.attached {
+		return p.attachRoutes(ctx)
+	}
 	return p.syncNodes(ctx, 3)
 }
 
@@ -395,6 +498,11 @@ func (p *Pool) RefreshNodes(ctx context.Context) error {
 //
 // 有独立端口的节点返回其专属地址；provider 节点返回空串（没有独立端口）。
 func (p *Pool) ProxyURLFor(nodeName string) string {
+	p.routeMu.RLock()
+	defer p.routeMu.RUnlock()
+	if p.checkRoute() != nil {
+		return ""
+	}
 	if n, ok := p.nodes.Get(nodeName); ok && n.ProxyURL != "" {
 		return n.ProxyURL
 	}
@@ -412,22 +520,38 @@ func (p *Pool) DefaultProxyURL() string {
 }
 
 // Executor 返回执行器。
-func (p *Pool) Executor() *Executor { return p.exec }
+func (p *Pool) Executor() *Executor { p.mu.Lock(); defer p.mu.Unlock(); return p.exec }
+
+// The previous executor is terminal. Publish its replacement only after setup.
+func (p *Pool) resetExecutor() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.exec.life.Err() == nil {
+		return
+	}
+	next := newExecutor(p)
+	next.Configure(*p.exec.cfg.Load())
+	next.quota = p.exec.quota
+	p.exec = next
+}
 
 // ConfigureExecutor 调整并发参数（空闲时生效）。
 //
 // workers 是并发请求数，perNode 是单节点在飞上限。
 func (p *Pool) ConfigureExecutor(workers, perNode int) {
-	p.exec.Configure(ExecutorConfig{Workers: workers, PerNode: perNode})
+	p.Executor().Configure(ExecutorConfig{Workers: workers, PerNode: perNode})
 }
 
 // Attach 连接一个已经在运行的内核，不启动进程。
 //
 // 用于「内核由别处托管、本进程只做请求分发」的场景（例如多语言客户端共用
 // 同一个 mihomo 实例）。节点与独立端口的映射来自控制面：
-// 同名节点的端口按 BasePort 起的顺序无法恢复，因此这里只用控制面信息，
-// 节点若没有独立端口则 ProxyURL 为空（只能走共享端口）。
+// 指定 ReadyFile 时交叉校验控制面代次；否则仅允许查看，不猜测独立端口。
 func (p *Pool) Attach(ctx context.Context) error {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
 	p.mu.Lock()
 	if p.started {
 		p.mu.Unlock()
@@ -439,14 +563,16 @@ func (p *Pool) Attach(ctx context.Context) error {
 		return fmt.Errorf("mihomo-pool: 控制面无响应: %w", err)
 	}
 
+	if err := p.attachRoutes(ctx); err != nil {
+		return err
+	}
+	p.resetExecutor()
+	p.attached = true
 	p.mu.Lock()
 	p.started = true
 	p.proxyBase = p.opts.localProxyURL(p.opts.SocksPort)
 	p.mu.Unlock()
-
-	// 没有 Bindings（进程不是我们起的），节点按名字反推端口不可靠，
-	// 这里只同步节点名与类型；需要独立端口请在配置侧固定 BasePort 顺序。
-	return p.syncNodes(ctx, 5)
+	return nil
 }
 
 // Running 判断是否已启动或已 attach。
@@ -460,17 +586,18 @@ func (p *Pool) Running() bool {
 //
 // 只对带 Subscription 归属的节点生效；inline 节点不受配额约束。
 func (p *Pool) SetQuota(sub string, ratio float64) {
-	if p.exec != nil && p.exec.quota != nil {
-		p.exec.quota.SetLimit(sub, ratio)
+	if e := p.Executor(); e != nil && e.quota != nil {
+		e.quota.SetLimit(sub, ratio)
 	}
 }
 
 // QuotaSnapshot 返回各订阅当前的在飞占比。
 func (p *Pool) QuotaSnapshot() map[string]float64 {
-	if p.exec == nil || p.exec.quota == nil {
+	e := p.Executor()
+	if e == nil || e.quota == nil {
 		return nil
 	}
-	return p.exec.quota.Snapshot()
+	return e.quota.Snapshot()
 }
 
 // WaitReady 阻塞到内核就绪（用于测试与启动编排）。
@@ -482,7 +609,7 @@ func (p *Pool) WaitReady(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
-			if p.kernel.Status().State == StateRunning {
+			if p.Status(ctx).State == StateRunning {
 				if err := p.ctl.Pinger(ctx); err == nil {
 					return nil
 				}

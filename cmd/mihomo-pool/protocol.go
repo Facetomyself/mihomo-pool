@@ -305,11 +305,11 @@ func nodesToData(nodes []*mihomopool.Node) []map[string]any {
 			"provider":  n.Provider,
 			"proxy_url": n.ProxyURL,
 			"port":      n.Port,
-			"delay_ms":  n.DelayMS,
-			"alive":     n.Alive,
-			"healthy":   n.Healthy(),
-			"score":     n.Score(),
-			"inflight":  n.Inflight(),
+			"delay_ms":  n.EffectiveDelayMS(), "probe_state": n.ProbeState(), "probed_at": n.ProbedAt, "probe_failures": n.ProbeFailures,
+			"alive":    n.Alive,
+			"healthy":  n.Healthy(),
+			"score":    n.Score(),
+			"inflight": n.Inflight(),
 		})
 	}
 	return out

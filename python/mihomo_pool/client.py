@@ -5,11 +5,12 @@
 1. 常驻异步客户端（推荐，高并发场景）
    --------------------------------------------------
    async with Pool(...) as pool:
-       results = await pool.gather([pool.get(u) for u in urls])
+       async for result in pool.imap(urls, concurrency=32):
+           print(result.status)
 
    底层是一个长驻的 `mihomo-pool serve` 子进程，通过 stdin/stdout
    收发一行一个 JSON。并发由 Go 侧 worker 池执行，Python 只是投递和收集，
-   所以不受 GIL 限制，也不会有 asyncio 协程数量的压力。
+   imap 只创建窗口内的任务。
 
 2. 单次调用
    --------------------------------------------------
@@ -30,8 +31,9 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Sequence
+from typing import Any, AsyncIterable, AsyncIterator, Iterable, Sequence, cast
 
 __version__ = "1.0.0"
 PROTOCOL_VERSION = 1
@@ -216,6 +218,16 @@ def find_binary(explicit: str | None = None) -> str:
 # --------------------------------------------------------------------------- #
 
 
+def _file_args(ready_file: str | None, secret_file: str | None, sub_file: str | None) -> list[str]:
+    args = []
+    for flag, path in (("-ready-file", ready_file), ("-secret-file", secret_file), ("-sub-file", sub_file)):
+        if path is not None:
+            if not path:
+                raise PoolError(f"{flag} 文件路径不能为空")
+            args.extend((flag, os.fspath(path)))
+    return args
+
+
 class HelloData(dict):
     """握手消息的降级视图：data 缺失时回落到顶层字段。"""
 
@@ -251,6 +263,9 @@ class Pool:
         api_port: int | None = None,
         base_port: int | None = None,
         secret: str | None = None,
+        ready_file: str | None = None,
+        secret_file: str | None = None,
+        sub_file: str | None = None,
         allow_lan: bool = False,
         workers: int = 32,
         per_node: int = 4,
@@ -268,6 +283,9 @@ class Pool:
         request_timeout: float = 120.0,
     ) -> None:
         self._binary = find_binary(binary)
+        if (secret and secret_file) or (subscription and sub_file):
+            raise PoolError("secret / subscription 不能与对应文件同时指定")
+        self._file_args = _file_args(ready_file, secret_file, sub_file)
         self._opts = {
             "binary_mihomo": binary_mihomo,
             "work_dir": work_dir,
@@ -292,20 +310,22 @@ class Pool:
         self._request_timeout = request_timeout
         self._env = env
 
-        self._proc: subprocess.Popen | None = None
+        self._proc: asyncio.subprocess.Process | None = None
         self._hello: dict[str, Any] = {}
         self._pending: dict[str, asyncio.Future] = {}
         self._seq = 0
         self._seq_lock = threading.Lock()
         self._reader_task: asyncio.Task | None = None
         self._write_lock: asyncio.Lock | None = None
-        self._stderr_buf: list[str] = []
+        self._stderr_task: asyncio.Task | None = None
+        self._stderr_buf: deque[str] = deque(maxlen=16)
+        self._eof = False
         self._closed = False
 
     # ---- 构建命令行 ---------------------------------------------------- #
 
     def _build_cmd(self) -> list[str]:
-        cmd = [self._binary, "serve"]
+        cmd = [self._binary, "serve", *self._file_args]
         o = self._opts
         if o["binary_mihomo"]:
             cmd += ["-bin", o["binary_mihomo"]]
@@ -358,7 +378,11 @@ class Pool:
             target=self._loop.run_forever, name="mihomo-pool-loop", daemon=True
         )
         self._thread.start()
-        self._run_sync(self.start())
+        try:
+            self._run_sync(self.start())
+        except BaseException:
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *exc_info: Any) -> None:
@@ -367,12 +391,16 @@ class Pool:
         finally:
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(timeout=5)
+            if not self._thread.is_alive():
+                self._loop.close()
 
     def _run_sync(self, coro: Any) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
 
     async def start(self) -> "Pool":
         """启动子进程并完成握手。"""
+        if self._closed or self._eof:
+            raise PoolError("客户端已关闭")
         if self._proc is not None:
             return self
 
@@ -387,49 +415,37 @@ class Pool:
             cmd = [sys.executable] + cmd
 
         try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-                env=env,
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=env,
             )
         except OSError as exc:
             raise PoolError(f"启动 mihomo-pool 失败: {exc}") from exc
 
         self._write_lock = asyncio.Lock()
+        # 先登记握手再启动读循环，避免极快的 hello / EOF 丢失。
+        ready = asyncio.get_running_loop().create_future()
+        self._pending["__hello__"] = ready
         self._reader_task = asyncio.create_task(self._read_loop())
-
-        # 等 hello
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
         try:
-            hello = await asyncio.wait_for(
-                self._wait_hello(), timeout=self._startup_timeout
-            )
+            hello = await asyncio.wait_for(ready, timeout=self._startup_timeout)
+            data = hello.get("data") or HelloData(hello)
+            proto = int(data.get("protocol") or hello.get("protocol") or 0)
+            if proto != PROTOCOL_VERSION:
+                raise ProtocolVersionMismatch(
+                    f"协议版本不匹配: CLI={proto} 客户端={PROTOCOL_VERSION}"
+                )
+            self._hello = dict(data)
+            return self
         except asyncio.TimeoutError as exc:
             await self.aclose()
             raise PoolError(
                 f"等待握手超时（{self._startup_timeout}s）: {self._stderr_text()}"
             ) from exc
-        except Exception:
+        except BaseException:
             await self.aclose()
             raise
-
-        # 协议信息在 hello.data 里；兼容把字段平铺在顶层的旧实现
-        data = hello.get("data") or HelloData(hello)
-        proto = int(data.get("protocol") or hello.get("protocol") or 0)
-        if proto != PROTOCOL_VERSION:
-            await self.aclose()
-            raise ProtocolVersionMismatch(
-                f"协议版本不匹配: CLI={proto} 客户端={PROTOCOL_VERSION}"
-            )
-        self._hello = dict(data)
-        return self
-
-    async def _wait_hello(self) -> dict[str, Any]:
-        fut: asyncio.Future = asyncio.get_event_loop().create_future()
-        self._pending["__hello__"] = fut
-        return await fut
 
     @property
     def hello(self) -> dict[str, Any]:
@@ -449,53 +465,33 @@ class Pool:
         if self._closed:
             return
         self._closed = True
-
+        self._fail_pending("连接已关闭")
         proc = self._proc
-        self._proc = None
-
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._reader_task = None
-
         if proc is None:
             return
-
-        # 尽力发一次 close，让 Go 侧优雅收尾
         try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.write(b'{"op":"close"}\n')
-                proc.stdin.flush()
-        except Exception:
-            pass
-
-        try:
-            proc.stdin.close()  # type: ignore[union-attr]
-        except Exception:
-            pass
-
-        try:
-            await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=10)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await asyncio.to_thread(proc.wait)
-
-        # 显式关掉三个管道，否则 FileIO 要等 GC 才释放，
-        # 长跑进程反复建 Pool 会持续泄漏 fd
-        for pipe in (proc.stdout, proc.stderr):
+            # 关闭期间继续排空 stdout/stderr，避免子进程卡在写管道。
+            if proc.stdin and not proc.stdin.is_closing():
+                try:
+                    proc.stdin.write(b'{"op":"close"}\n')
+                except (OSError, RuntimeError):
+                    pass
+                proc.stdin.close()
             try:
-                if pipe is not None and not pipe.closed:
-                    pipe.close()
-            except Exception:
+                await asyncio.wait_for(proc.wait(), timeout=10)
+            except asyncio.TimeoutError:
                 pass
-
-        for fut in self._pending.values():
-            if not fut.done():
-                fut.set_exception(PoolError("连接已关闭"))
-        self._pending.clear()
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            readers = [t for t in (self._reader_task, self._stderr_task) if t is not None]
+            await asyncio.gather(*readers, return_exceptions=True)
+            self._reader_task = self._stderr_task = None
+            self._proc = None
 
     def close(self) -> None:
         """同步关闭（配合 with 使用）。"""
@@ -511,62 +507,69 @@ class Pool:
 
     # ---- 读写 ---------------------------------------------------------- #
 
+    def _fail_pending(self, reason: str) -> None:
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(PoolError(reason))
+        self._pending.clear()
+
+    async def _drain_stderr(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        stderr = self._proc.stderr
+        while chunk := await stderr.read(4096):
+            self._stderr_buf.append(chunk.decode("utf-8", errors="replace"))
+
     async def _read_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
         stdout = self._proc.stdout
-        loop = asyncio.get_running_loop()
+        try:
+            # readline 的默认限制是 64 KiB；按块拼接，保留大响应兼容性。
+            line = bytearray()
+            while chunk := await stdout.read(65536):
+                pieces = chunk.split(b"\n")
+                for piece in pieces[:-1]:
+                    line.extend(piece)
+                    self._receive(line)
+                    line.clear()
+                line.extend(pieces[-1])
+            if line:
+                self._receive(line)
+        finally:
+            self._eof = True
+            self._fail_pending(f"内核进程已退出: {self._stderr_text() or '无 stderr 输出'}")
 
-        while True:
-            try:
-                line = await loop.run_in_executor(None, stdout.readline)
-            except (ValueError, OSError):
-                break
-            if not line:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                # 协议污染：记到 stderr 缓冲，不打断主循环
-                self._stderr_buf.append(f"非 JSON 输出: {line[:200]!r}")
-                continue
-
-            kind = msg.get("kind") or ""
-            mid = msg.get("id") or ""
-
-            if kind == "hello" or mid == "__hello__":
-                fut = self._pending.pop("__hello__", None)
-                if fut is not None and not fut.done():
-                    fut.set_result(msg)
-                continue
-
-            fut = self._pending.pop(mid, None) if mid else None
-            if fut is not None and not fut.done():
-                fut.set_result(msg)
-
-        # 进程结束：唤醒所有等待者
-        for mid, fut in list(self._pending.items()):
-            if not fut.done():
-                fut.set_exception(
-                    PoolError(f"内核进程已退出: {self._stderr_text() or '无 stderr 输出'}")
-                )
-        self._pending.clear()
+    def _receive(self, line: bytearray) -> None:
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except (ValueError, UnicodeError):
+            self._stderr_buf.append("非 JSON 输出")
+            return
+        if not isinstance(msg, dict):
+            return
+        mid = "__hello__" if msg.get("kind") == "hello" else msg.get("id")
+        if not isinstance(mid, str):
+            return
+        fut = self._pending.pop(mid, None)
+        if fut is not None and not fut.done():
+            fut.set_result(msg)
 
     async def _send(self, payload: dict[str, Any]) -> None:
-        if self._closed or self._proc is None or self._proc.stdin is None:
+        if self._closed or self._eof or not self._proc or not self._proc.stdin:
             raise PoolError("客户端已关闭")
         data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        stdin = self._proc.stdin
         assert self._write_lock is not None
         async with self._write_lock:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self._write_raw, data)
-
-    def _write_raw(self, data: bytes) -> None:
-        assert self._proc is not None and self._proc.stdin is not None
-        self._proc.stdin.write(data)
-        self._proc.stdin.flush()
+            if self._closed or self._eof or stdin.is_closing():
+                raise PoolError("客户端已关闭")
+            try:
+                # 一次提交完整帧；取消 drain 不会留下半条 JSON 或后台写线程。
+                stdin.write(data)
+                await stdin.drain()
+            except (OSError, RuntimeError) as exc:
+                raise PoolError("写入子进程失败") from exc
 
     def _next_id(self) -> str:
         with self._seq_lock:
@@ -574,18 +577,7 @@ class Pool:
             return str(self._seq)
 
     def _stderr_text(self) -> str:
-        parts = list(self._stderr_buf)
-        proc = self._proc
-        if proc is not None and proc.stderr is not None:
-            try:
-                # 只在进程结束或明显出错时读，避免阻塞
-                if proc.poll() is not None:
-                    raw = proc.stderr.read() or b""
-                    if raw:
-                        parts.append(raw.decode("utf-8", errors="replace"))
-            except Exception:
-                pass
-        return " | ".join(p for p in parts if p)[:2000]
+        return " | ".join(self._stderr_buf)[-2000:]
 
     # ---- 请求 ---------------------------------------------------------- #
 
@@ -598,18 +590,22 @@ class Pool:
         fut: asyncio.Future = loop.create_future()
         self._pending[mid] = fut
 
-        try:
+        async def exchange() -> dict[str, Any]:
             await self._send(payload)
-        except Exception:
-            self._pending.pop(mid, None)
-            raise
+            return await fut
 
         t = timeout if timeout is not None else self._request_timeout
         try:
-            return await asyncio.wait_for(fut, timeout=t)
+            return await asyncio.wait_for(exchange(), timeout=t)
         except asyncio.TimeoutError as exc:
-            self._pending.pop(mid, None)
             raise PoolError(f"请求超时（{t}s，id={mid}）") from exc
+        finally:
+            self._pending.pop(mid, None)
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                # 写入失败和 EOF 可能同一轮发生，回收尚未被 await 的异常。
+                fut.exception()
 
     async def request(
         self,
@@ -694,32 +690,78 @@ class Pool:
         *,
         return_exceptions: bool = False,
     ) -> list[Response]:
-        """并发跑一批请求。
+        """兼容 asyncio.gather 的一次性投递语义；大批量请用 imap。"""
+        return await asyncio.gather(*coros, return_exceptions=return_exceptions)
 
-        与 asyncio.gather 不同：这里是「先把所有请求投递给 Go 侧」，
-        真正的并发度由 Go 的 worker 池控制，Python 侧只是等结果。
-        所以即便你塞 10 万个请求，Python 也只会有 10 万个协程但不占线程。
-        """
-        tasks = [asyncio.ensure_future(c) for c in coros]
-        return await asyncio.gather(*tasks, return_exceptions=return_exceptions)
+    async def _window(
+        self, urls: Iterable[str] | AsyncIterable[str], concurrency: int | None,
+        kw: dict[str, Any],
+    ) -> AsyncIterator[tuple[int, Response]]:
+        limit = concurrency if concurrency and concurrency > 0 else max(self._workers, 1)
+        slots = asyncio.Semaphore(limit)
+        completed: asyncio.Queue[asyncio.Task] = asyncio.Queue()
+        pending: dict[asyncio.Task, int] = {}
+
+        async def feed() -> None:
+            # 在取下一条输入前占位；异步数据源暂停时仍能输出已完成的请求。
+            source = urls.__aiter__() if isinstance(urls, AsyncIterable) else iter(urls)
+            i = 0
+            while True:
+                await slots.acquire()
+                try:
+                    if hasattr(source, "__anext__"):
+                        url = await source.__anext__()
+                    else:
+                        url = next(source)
+                except (StopIteration, StopAsyncIteration):
+                    return
+                task = asyncio.create_task(self.get(url, **kw))
+                pending[task] = i
+                task.add_done_callback(completed.put_nowait)
+                i += 1
+
+        feeder = asyncio.create_task(feed())
+        feeder.add_done_callback(completed.put_nowait)
+        reading = True
+        try:
+            while reading or pending:
+                task = await completed.get()
+                if task is feeder:
+                    reading = False
+                    task.result()
+                    continue
+                index = pending.pop(task)
+                yield index, task.result()
+                slots.release()
+        finally:
+            feeder.cancel()
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(feeder, *pending, return_exceptions=True)
+
+    async def imap(
+        self, urls: Iterable[str] | AsyncIterable[str], *,
+        concurrency: int | None = None, **kw: Any,
+    ) -> AsyncIterator[Response]:
+        """按完成顺序逐条返回；提前结束时请显式 aclose() 迭代器。"""
+        window = self._window(urls, concurrency, kw)
+        try:
+            async for _, result in window:
+                yield result
+        finally:
+            await window.aclose()
 
     async def map(
-        self,
-        urls: Sequence[str],
-        *,
-        concurrency: int | None = None,
-        **kw: Any,
+        self, urls: Iterable[str] | AsyncIterable[str], *,
+        concurrency: int | None = None, **kw: Any,
     ) -> list[Response]:
-        """对一批 URL 做 GET，可限制 Python 侧同时在飞的协程数。"""
-        if concurrency is None or concurrency <= 0:
-            concurrency = len(urls) or 1
-        sem = asyncio.Semaphore(concurrency)
-
-        async def one(u: str) -> Response:
-            async with sem:
-                return await self.get(u, **kw)
-
-        return await self.gather([one(u) for u in urls])
+        """窗口内按完成顺序消费，按输入顺序返回完整列表。"""
+        results: list[Response | None] = []
+        async for index, result in self._window(urls, concurrency, kw):
+            if index >= len(results):
+                results.extend([None] * (index + 1 - len(results)))
+            results[index] = result
+        return cast(list[Response], results)
 
     # ---- 控制面 -------------------------------------------------------- #
 
@@ -772,6 +814,9 @@ def call(
     binary: str | None = None,
     binary_mihomo: str | None = None,
     work_dir: str | None = None,
+    ready_file: str | None = None,
+    secret_file: str | None = None,
+    sub_file: str | None = None,
     socks_port: int | None = None,
     api_port: int | None = None,
     base_port: int | None = None,
@@ -785,6 +830,7 @@ def call(
         method = "POST"
     cmd = [exe, "call", "-method", method, "-timeout", str(timeout_ms),
            "-retries", str(retries)]
+    cmd += _file_args(ready_file, secret_file, sub_file)
     if binary_mihomo:
         cmd += ["-bin", binary_mihomo]
     if work_dir:
@@ -837,6 +883,9 @@ def batch(
     binary: str | None = None,
     binary_mihomo: str | None = None,
     work_dir: str | None = None,
+    ready_file: str | None = None,
+    secret_file: str | None = None,
+    sub_file: str | None = None,
     no_kernel: bool = False,
     timeout_ms: int = 20000,
 ) -> list[Response]:
@@ -847,6 +896,7 @@ def batch(
     exe = find_binary(binary)
     cmd = [exe, "batch", "-workers", str(workers), "-per-node", str(per_node),
            "-strategy", strategy, "-timeout", str(timeout_ms)]
+    cmd += _file_args(ready_file, secret_file, sub_file)
     if binary_mihomo:
         cmd += ["-bin", binary_mihomo]
     if work_dir:
@@ -868,6 +918,10 @@ def batch(
         arr = json.loads(out)
     except json.JSONDecodeError as exc:
         raise ProtocolError(f"batch 输出不是 JSON: {out[:300]!r}") from exc
+    if isinstance(arr, dict) and arr.get("error"):
+        raise PoolError(str(arr["error"]))
+    if not isinstance(arr, list):
+        raise ProtocolError("batch 输出不是 JSON 数组")
     return [Response.from_msg(m) for m in arr]
 
 

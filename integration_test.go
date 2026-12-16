@@ -291,7 +291,7 @@ func TestIntegrationIsolatedPorts(t *testing.T) {
 	o.APIPort = freePort(t)
 	o.BasePort = freePort(t) // 要连续两个：BasePort, BasePort+1
 	// 保证 BasePort+1 也空闲
-	for portOpen(o.BasePort) || portOpen(o.BasePort+1) {
+	for available(o.BasePort) != nil || available(o.BasePort+1) != nil {
 		o.BasePort = freePort(t)
 	}
 	o.StartTimeout = 25 * time.Second

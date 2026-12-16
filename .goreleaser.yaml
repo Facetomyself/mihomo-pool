@@ -1,7 +1,7 @@
 # GoReleaser 配置。
 #
 # 本地验证：goreleaser check && goreleaser release --snapshot --clean
-# 正式发布：打 tag 后由 .github/workflows/release.yml 自动跑
+# 仅供本地跨平台原版快照；生产同步构建使用 scripts/embedded.py，见 RELEASING.md
 #
 # 版本注入：main.buildVersion 是 CLI 版本，库版本在 options.go 里是常量
 # （API 兼容性语义，不随发行变）。两者都会在 version 子命令里输出。
@@ -109,6 +109,9 @@ archives:
       - LICENSE
       - README.md
       - CHANGELOG.md
+      - RUNTIME.md
+      - deploy/*
+      - scripts/*.py
       - skills/mihomo-pool/SKILL.md
       # 只收 Python 源码。python/** 会把本地跑测试生成的 __pycache__/*.pyc
       # 一起打进去——那是特定解释器版本的字节码，对其他版本只是垃圾。

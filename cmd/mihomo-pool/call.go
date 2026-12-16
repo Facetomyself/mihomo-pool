@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
+	"os/signal"
+	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	mihomopool "github.com/Facetomyself/mihomo-pool"
@@ -74,19 +76,25 @@ func runCall(argv []string) int {
 		return fail("缺少 URL", map[string]any{"usage": "mihomo-pool call [参数] <url>"})
 	}
 
-	ctx, cancel := signalContext()
-	defer cancel()
-
-	pool, err := mihomopool.New(cf.toOptions())
+	subURL, err := resolveSubscription(subURL, cf.subFile)
 	if err != nil {
 		return fail(err.Error(), nil)
 	}
 
-	attachErr, serr := startOrAttach(ctx, pool, noKernel, subURL, nodesFile)
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	opts := cf.toOptions()
+	pool, err := mihomopool.New(opts)
+	if err != nil {
+		return fail(err.Error(), nil)
+	}
+
+	defer stopPool(pool)
+	attachErr, serr := startOrAttach(ctx, pool, noKernel, subURL, nodesFile, strictAttach(opts))
 	if serr != nil {
 		return fail(serr.Error(), nil)
 	}
-	defer stopPool(pool)
 
 	if err := pool.SetStrategy(mihomopool.Strategy(strategy)); err != nil {
 		return fail(err.Error(), nil)
@@ -156,6 +164,7 @@ func runBatch(argv []string) int {
 	var (
 		input       string
 		workers     int
+		window      int
 		perNode     int
 		strategy    string
 		timeout     int
@@ -170,6 +179,7 @@ func runBatch(argv []string) int {
 	)
 	fs.StringVar(&input, "i", "", "输入文件（默认 stdin）")
 	fs.IntVar(&workers, "workers", 32, "并发数")
+	fs.IntVar(&window, "window", 0, "流式窗口：最多保留的未输出请求数，0 跟随 workers")
 	fs.IntVar(&perNode, "per-node", 4, "单节点在飞上限")
 	fs.StringVar(&strategy, "strategy", string(mihomopool.StrategyLeastInflight), "分发策略")
 	fs.IntVar(&timeout, "timeout", 20000, "默认超时毫秒")
@@ -186,10 +196,29 @@ func runBatch(argv []string) int {
 		return 2
 	}
 
+	subURL, err := resolveSubscription(subURL, cf.subFile)
+	if err != nil {
+		return fail(err.Error(), nil)
+	}
+
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	var in io.Reader = os.Stdin
+	if window < 0 {
+		return fail("-window 不能为负数", nil)
+	}
+	if window == 0 {
+		window = workers
+		if window <= 0 {
+			window = 32
+		}
+	}
+	// stdout 管道断开时让 Write 返回 EPIPE，确保有机会取消请求并停止内核。
+	sigpipe := make(chan os.Signal, 1)
+	signal.Notify(sigpipe, syscall.SIGPIPE)
+	defer signal.Stop(sigpipe)
+
+	in := os.Stdin
 	if input != "" {
 		f, err := os.Open(input)
 		if err != nil {
@@ -199,30 +228,36 @@ func runBatch(argv []string) int {
 		in = f
 	}
 
-	msgs, err := readBatchInput(in, timeout, retries)
-	if err != nil {
-		return fail(err.Error(), nil)
-	}
-	if allowDirect {
+	var msgs []*requestMsg
+	if !stream {
+		msgs, err = readBatchInput(in, timeout, retries)
+		if err != nil {
+			return fail(err.Error(), nil)
+		}
+		if len(msgs) == 0 {
+			return fail("输入里没有请求", nil)
+		}
 		for _, m := range msgs {
-			if m.AllowDirect == nil {
-				v := true
-				m.AllowDirect = &v
+			setBatchDirect(m, allowDirect)
+		}
+	} else if outFile != "" {
+		// 流式模式打开输出时输入还未读完，不能截断同一个文件（包括硬链接）。
+		if src, e := in.Stat(); e == nil && src.Mode().IsRegular() {
+			if dst, e := os.Stat(outFile); e == nil && os.SameFile(src, dst) {
+				return fail("流式输入和输出不能是同一文件", nil)
 			}
 		}
 	}
-	if len(msgs) == 0 {
-		return fail("输入里没有请求", nil)
-	}
 
-	pool, err := mihomopool.New(cf.toOptions())
+	opts := cf.toOptions()
+	pool, err := mihomopool.New(opts)
 	if err != nil {
 		return fail(err.Error(), nil)
 	}
-	if _, serr := startOrAttach(ctx, pool, noKernel, subURL, nodesFile); serr != nil {
+	defer stopPool(pool)
+	if _, serr := startOrAttach(ctx, pool, noKernel, subURL, nodesFile, strictAttach(opts)); serr != nil {
 		return fail(serr.Error(), nil)
 	}
-	defer stopPool(pool)
 
 	if err := pool.SetStrategy(mihomopool.Strategy(strategy)); err != nil {
 		return fail(err.Error(), nil)
@@ -235,246 +270,362 @@ func runBatch(argv []string) int {
 		if err != nil {
 			return fail("创建输出失败: "+err.Error(), nil)
 		}
-		defer f.Close()
 		outf = f
 	} else {
 		outf = os.Stdout
 	}
 
+	var failed bool
 	if stream {
-		return runBatchStream(ctx, pool, msgs, outf)
+		// 继承的 stdout 可能是不可轮询的阻塞 fd，Close 也未必能唤醒
+		// 正在进行的系统调用。命令退出不能依赖下游恢复读取。
+		type outcome struct {
+			failed bool
+			err    error
+		}
+		done := make(chan outcome, 1)
+		submit := pool.Executor().Submit
+		go func() {
+			bad, streamErr := runBatchStream(ctx, in, outf, submit, window, timeout, retries, allowDirect)
+			done <- outcome{bad, streamErr}
+		}()
+		select {
+		case result := <-done:
+			failed, err = result.failed, result.err
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	} else {
+		failed, err = runBatchCollect(ctx, pool.Executor().ForEach, msgs, outf, pretty)
 	}
-	return runBatchCollect(ctx, pool, msgs, outf, pretty)
+	if outFile != "" {
+		if closeErr := outf.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
+		// 不向 JSONL 流追加非请求记录，也不重试已断开的 stdout。
+		fmt.Fprintln(os.Stderr, "mihomo-pool batch:", err)
+		return 1
+	}
+	if failed {
+		return 1
+	}
+	return 0
 }
 
-// batchKey 是批量执行时占据 Request.Tag 的内部标记。
-//
-// 为什么借用 Tag：Response.Tag 是唯一能原样穿过执行器的字段，
-// 而 ForEach 的回调顺序不保证，不能靠位置索引对号入座。
-// 业务自己的 tag 被搬到 Origin 里，回包时再还原。
-type batchKey struct {
-	ID     string
-	Origin string
+func setBatchDirect(m *requestMsg, allow bool) {
+	if allow && m.AllowDirect == nil {
+		m.AllowDirect = &allow
+	}
 }
 
-// prepareBatch 把协议消息转成库请求，并把 id 编进 Tag。
-func prepareBatch(msgs []*requestMsg) (reqs []*mihomopool.Request, origin map[string]string, errs map[int]*responseMsg) {
-	errs = map[int]*responseMsg{}
-	origin = map[string]string{}
+func batchError(m *requestMsg, err error) *responseMsg {
+	return &responseMsg{ID: m.ID, Op: "request", Kind: "err", Tag: m.Tag, Error: err.Error()}
+}
+
+type batchForEach func(context.Context, []*mihomopool.Request, func(*mihomopool.Response)) error
+
+// 收集模式按原下标回填，不依赖用户 id 或 tag 唯一，也不依赖回调顺序。
+func runBatchCollect(ctx context.Context, each batchForEach, msgs []*requestMsg, out io.Writer, pretty bool) (bool, error) {
+	results := make([]*responseMsg, len(msgs))
+	reqs := make([]*mihomopool.Request, 0, len(msgs))
 	for i, m := range msgs {
-		lreq, err := m.toLibraryRequest()
+		req, err := m.toLibraryRequest()
 		if err != nil {
-			errs[i] = &responseMsg{ID: m.ID, Op: "request", Kind: "err", OK: false, Error: err.Error()}
+			results[i] = batchError(m, err)
 			continue
 		}
-		origin[m.ID] = lreq.Tag
-		lreq.Tag = m.ID
-		reqs = append(reqs, lreq)
+		req.Tag = strconv.Itoa(i)
+		reqs = append(reqs, req)
 	}
-	return reqs, origin, errs
-}
-
-// responseFor 把执行器结果还原成协议消息。
-func responseFor(resp *mihomopool.Response, origin map[string]string) *responseMsg {
-	id := resp.Tag
-	out := fromLibraryResponse(id, resp)
-	out.Tag = origin[id]
-	return out
-}
-
-// runBatchCollect 收集全部结果后一次性输出数组。
-//
-// 必须走 pool.Executor().ForEach 而不是自己起 goroutine：
-// 执行器内部的 worker 池与"每节点在飞上限"是一套约束，绕过它直接
-// 并发调用 Do 会瞬间打满上限，结果是大量"在飞已满"的假失败。
-func runBatchCollect(ctx context.Context, pool *mihomopool.Pool, msgs []*requestMsg, out *os.File, pretty bool) int {
-	w := bufio.NewWriterSize(out, 1<<20)
-	defer w.Flush()
-
-	results := make([]*responseMsg, len(msgs))
-	reqs, origin, errs := prepareBatch(msgs)
-	for i, e := range errs {
-		results[i] = e
-	}
-
-	// 按下标记录每个已完成请求对应的原始位置
-	posOf := make(map[string]int, len(msgs))
-	for i, m := range msgs {
-		posOf[m.ID] = i
-	}
-
-	var mu sync.Mutex
-	_ = pool.Executor().ForEach(ctx, reqs, func(resp *mihomopool.Response) {
-		out := responseFor(resp, origin)
-		mu.Lock()
-		if idx, ok := posOf[out.ID]; ok {
-			results[idx] = out
+	err := each(ctx, reqs, func(resp *mihomopool.Response) {
+		if resp == nil {
+			return
 		}
-		mu.Unlock()
+		i, e := strconv.Atoi(resp.Tag)
+		if e != nil || i < 0 || i >= len(msgs) {
+			return
+		}
+		result := fromLibraryResponse(msgs[i].ID, resp)
+		result.Tag = msgs[i].Tag
+		results[i] = result
 	})
-
-	var data []byte
-	var err error
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	failed := false
+	for i, r := range results {
+		if r == nil {
+			return false, fmt.Errorf("请求 #%d 缺少结果", i)
+		}
+		failed = failed || !r.OK
+	}
+	enc := json.NewEncoder(out)
 	if pretty {
-		data, err = json.MarshalIndent(results, "", "  ")
-	} else {
-		data, err = json.Marshal(results)
+		enc.SetIndent("", "  ")
 	}
-	if err != nil {
-		return fail("序列化结果失败: "+err.Error(), nil)
-	}
-	w.Write(data)
-	w.WriteByte('\n')
-	_ = w.Flush()
-
-	failed := 0
-	for _, r := range results {
-		if r != nil && !r.OK {
-			failed++
-		}
-	}
-	if failed > 0 {
-		return 1
-	}
-	return 0
+	return failed, enc.Encode(results)
 }
 
-// runBatchStream 边完成边输出 JSONL。
-//
-// 同样走执行器的 worker 池：并发度由 -workers 与 -per-node 共同决定，
-// 流式输出只是把结果即时写出去，不改变调度方式。
-func runBatchStream(ctx context.Context, pool *mihomopool.Pool, msgs []*requestMsg, out *os.File) int {
-	w := bufio.NewWriterSize(out, 1<<20)
-	defer w.Flush()
+type batchSubmit func(context.Context, *mihomopool.Request) (<-chan *mihomopool.Response, error)
 
-	failed := 0
-	writeOne := func(r *responseMsg) {
-		b, _ := json.Marshal(r)
-		w.Write(b)
-		w.WriteByte('\n')
-		_ = w.Flush() // 流式要立即刷
-		if !r.OK {
-			failed++
+// 每个请求有独立的 Submit 回包通道，避免慢首项挡住后续结果。
+func submitBatch(ctx context.Context, submit batchSubmit, m *requestMsg) *responseMsg {
+	req, err := m.toLibraryRequest()
+	if err != nil {
+		return batchError(m, err)
+	}
+	ch, err := submit(ctx, req)
+	if err != nil {
+		return batchError(m, err)
+	}
+	select {
+	case resp := <-ch:
+		if resp == nil {
+			return batchError(m, fmt.Errorf("执行器未返回结果"))
 		}
+		result := fromLibraryResponse(m.ID, resp)
+		result.Tag = m.Tag
+		return result
+	case <-ctx.Done():
+		return nil
 	}
+}
 
-	reqs, origin, errs := prepareBatch(msgs)
-	for _, e := range errs {
-		writeOne(e)
+// 读、执行、写相互独立。先占窗口再读下一条，JSONL 写成功才归还名额。
+// 解析中途失败时先输出已接收请求的结果，然后报告解析错误。
+func runBatchStream(parent context.Context, in io.ReadCloser, out io.Writer, submit batchSubmit, window, timeout, retries int, allowDirect bool) (bool, error) {
+	if window <= 0 {
+		return false, fmt.Errorf("流式窗口必须为正数")
 	}
-
-	var mu sync.Mutex
-	_ = pool.Executor().ForEach(ctx, reqs, func(resp *mihomopool.Response) {
-		out := responseFor(resp, origin)
-		mu.Lock()
-		writeOne(out)
-		mu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	slots := make(chan struct{}, window)
+	results := make(chan *responseMsg)
+	end := make(chan error, 1)
+	go func() {
+		var wg sync.WaitGroup
+		reserve := func() error {
+			select {
+			case slots <- struct{}{}:
+				return ctx.Err()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if err := reserve(); err != nil {
+			end <- err
+			return
+		}
+		n := 0
+		err := decodeBatch(in, func(m *requestMsg) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			batchDefaults(m, n, timeout, retries)
+			setBatchDirect(m, allowDirect)
+			n++
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				result := submitBatch(ctx, submit, m)
+				select {
+				case results <- result:
+				case <-ctx.Done():
+				}
+			}()
+			return reserve()
+		})
+		wg.Wait()
+		if n == 0 && err == nil {
+			err = fmt.Errorf("输入里没有请求")
+		}
+		end <- err
+	}()
+	enc := json.NewEncoder(out)
+	failed := false
+	// 某些继承的 stdin 是阻塞 fd，不能依赖 Close 立即唤醒 Read。
+	// 取消时即使读端未见 EOF，主流程也不等待下一条输入。
+	stop := context.AfterFunc(ctx, func() {
+		if w, ok := out.(io.Closer); ok {
+			_ = w.Close()
+		}
+		_ = in.Close()
 	})
-
-	if failed > 0 {
-		return 1
-	}
-	return 0
-}
-
-// readBatchInput 解析批量输入，支持三种形态：
-//   - JSON 数组：[{...}, {...}]
-//   - JSONL：每行一个对象
-//   - 纯 URL 行：每行一个 URL
-//
-// 注意：stdin 不可 Seek，所以这里只读一次、在内存里判定格式，
-// 不能在读完后再回头 Scan（管道上 Seek 会直接 EINVAL）。
-func readBatchInput(r io.Reader, defTimeout, defRetries int) ([]*requestMsg, error) {
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return nil, fmt.Errorf("读输入失败: %w", err)
-	}
-	trimmed := trimSpaceNL(string(b))
-	if trimmed == "" {
-		return nil, nil
-	}
-
-	if trimmed[0] == '[' {
-		var arr []requestMsg
-		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
-			return nil, fmt.Errorf("解析 JSON 数组失败: %w", err)
+	defer stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return failed, ctx.Err()
+		case err := <-end:
+			if ctx.Err() != nil {
+				return failed, ctx.Err()
+			}
+			return failed, err
+		case result := <-results:
+			if err := ctx.Err(); err != nil {
+				return failed, err
+			}
+			if err := enc.Encode(result); err != nil {
+				// 取消关闭管道也会让 Write 报错，优先保留真正的取消原因。
+				if ctx.Err() != nil {
+					return failed, ctx.Err()
+				}
+				cancel()
+				return failed, fmt.Errorf("写输出失败: %w", err)
+			}
+			failed = failed || !result.OK
+			<-slots
 		}
-		return applyBatchDefaults(arr, defTimeout, defRetries), nil
 	}
-	return scanBatch(strings.NewReader(trimmed), defTimeout, defRetries)
 }
 
-// scanBatch 逐行解析。
-func scanBatch(r io.Reader, defTimeout, defRetries int) ([]*requestMsg, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 1<<20), 16<<20)
-
-	var out []requestMsg
-	for sc.Scan() {
+// 只探测首个非空白字节，不要求 Seek，也不等待整行数组或整个输入。
+func decodeBatch(r io.Reader, yield func(*requestMsg) error) error {
+	br := bufio.NewReader(r)
+	for {
+		b, err := br.ReadByte()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("读输入失败: %w", err)
+		}
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		if err := br.UnreadByte(); err != nil {
+			return err
+		}
+		if b == '[' {
+			return decodeBatchArray(br, yield)
+		}
+		break
+	}
+	sc := bufio.NewScanner(br)
+	sc.Buffer(make([]byte, 0, 64<<10), 16<<20)
+	for i := 1; sc.Scan(); i++ {
 		line := trimSpaceNL(sc.Text())
 		if line == "" {
 			continue
 		}
+		m := new(requestMsg)
 		if line[0] == '{' {
-			var m requestMsg
-			if err := json.Unmarshal([]byte(line), &m); err != nil {
-				return nil, fmt.Errorf("第 %d 行解析失败: %w", len(out)+1, err)
+			if err := json.Unmarshal([]byte(line), m); err != nil {
+				return fmt.Errorf("第 %d 行解析失败: %w", i, err)
 			}
-			out = append(out, m)
-			continue
+		} else {
+			m.URL = line
 		}
-		// 纯 URL 行
-		out = append(out, requestMsg{URL: line, Op: "request"})
+		if err := yield(m); err != nil {
+			return err
+		}
 	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	return applyBatchDefaults(out, defTimeout, defRetries), nil
+	return sc.Err()
 }
 
-// applyBatchDefaults 给缺省字段补默认值。
-//
-// 关键：id 是调度侧的唯一键。批量输入里常常不带 id，
-// 若不给它生成一个，所有请求的 id 都是空串，回填结果时会互相覆盖，
-// 最终数组里只剩一条被反复重写。这里统一补成内部序号。
-func applyBatchDefaults(in []requestMsg, defTimeout, defRetries int) []*requestMsg {
+func decodeBatchArray(r io.Reader, yield func(*requestMsg) error) error {
+	d := json.NewDecoder(r)
+	if _, err := d.Token(); err != nil {
+		return err
+	}
+	for i := 1; d.More(); i++ {
+		m := new(requestMsg)
+		if err := d.Decode(m); err != nil {
+			return fmt.Errorf("解析 JSON 数组第 %d 项失败: %w", i, err)
+		}
+		if err := yield(m); err != nil {
+			return err
+		}
+	}
+	if _, err := d.Token(); err != nil {
+		return fmt.Errorf("JSON 数组未正确结束: %w", err)
+	}
+	// Decoder 可能预读了尾部；逐字节验证以免再解码任意大的第二个值。
+	tail := bufio.NewReader(io.MultiReader(d.Buffered(), r))
+	for {
+		b, err := tail.ReadByte()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch b {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return fmt.Errorf("JSON 数组后存在多余内容")
+		}
+	}
+}
+
+func readBatchInput(r io.Reader, timeout, retries int) ([]*requestMsg, error) {
+	var arr []requestMsg
+	err := decodeBatch(r, func(m *requestMsg) error { arr = append(arr, *m); return nil })
+	if err != nil {
+		return nil, err
+	}
+	return applyBatchDefaults(arr, timeout, retries), nil
+}
+
+func batchDefaults(m *requestMsg, i, timeout, retries int) {
+	if m.Op == "" {
+		m.Op = "request"
+	}
+	if m.TimeoutMS <= 0 {
+		m.TimeoutMS = timeout
+	}
+	if m.Retries == nil {
+		m.Retries = &retries
+	}
+	if m.ID == "" {
+		m.ID = fmt.Sprintf("#%d", i)
+	}
+}
+
+// 只有收集模式维护全局 id 去重表。流式模式原样返回显式 id，不按 id 关联结果。
+func applyBatchDefaults(in []requestMsg, timeout, retries int) []*requestMsg {
 	out := make([]*requestMsg, 0, len(in))
-	seen := map[string]int{}
-	for i := range in {
-		m := in[i]
-		if m.Op == "" {
-			m.Op = "request"
+	used := make(map[string]int, len(in))
+	for i, m := range in {
+		batchDefaults(&m, i, timeout, retries)
+		base := m.ID
+		if count := used[base]; count > 0 {
+			for {
+				count++
+				m.ID = fmt.Sprintf("%s~%d", base, count)
+				if used[m.ID] == 0 {
+					break
+				}
+			}
+			used[base] = count
 		}
-		if m.TimeoutMS <= 0 {
-			m.TimeoutMS = defTimeout
-		}
-		if m.Retries == nil {
-			r := defRetries
-			m.Retries = &r
-		}
-		if m.ID == "" {
-			m.ID = fmt.Sprintf("#%d", i)
-		}
-		// 用户自己给了重复 id 也要消歧，否则同样会互相覆盖
-		if n, dup := seen[m.ID]; dup {
-			seen[m.ID] = n + 1
-			m.ID = fmt.Sprintf("%s~%d", m.ID, n+1)
-		} else {
-			seen[m.ID] = 1
-		}
+		used[m.ID] = 1
 		out = append(out, &m)
 	}
 	return out
 }
 
+func strictAttach(opts mihomopool.Options) bool {
+	return opts.ReadyFile != "" || opts.SecretFile != "" || opts.Secret != ""
+}
+
 // startOrAttach 按 noKernel 决定启动内核还是连接已有内核。
 //
-// noKernel 时如果控制面连不上，不直接报错：调用方可能就是想用
+// noKernel 且未指定就绪文件或口令时，控制面连不上不直接报错：调用方可能就是想用
 // -allow-direct 直连跑一次（例如临时抓个页面），这时应该放行，
 // 让执行器把"无可用节点"交给 AllowDirect 分支处理。
-func startOrAttach(ctx context.Context, pool *mihomopool.Pool, noKernel bool, subURL, nodesFile string) (attachErr error, err error) {
+func startOrAttach(ctx context.Context, pool *mihomopool.Pool, noKernel bool, subURL, nodesFile string, strict bool) (attachErr error, err error) {
 	if noKernel {
 		if aerr := pool.Attach(ctx); aerr != nil {
+			if strict {
+				return nil, fmt.Errorf("连接指定内核失败: %w", aerr)
+			}
 			return aerr, nil
 		}
 		return nil, nil

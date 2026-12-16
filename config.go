@@ -117,6 +117,12 @@ func (o *Options) renderConfig(nodes []NodeSpec, providers []ProviderSpec) (stri
 		proxies = append(proxies, entry)
 
 		port := o.BasePort + i
+		if o.portPlan != nil {
+			port = o.portPlan[name]
+		}
+		if port < 1 || port > 65535 {
+			return "", nil, fmt.Errorf("node listener out of range: %d", port)
+		}
 		if port == o.SocksPort || port == o.APIPort {
 			return "", nil, fmt.Errorf("mihomo-pool: 节点 %s 的端口 %d 与 SocksPort/APIPort 冲突", name, port)
 		}
@@ -141,6 +147,9 @@ func (o *Options) renderConfig(nodes []NodeSpec, providers []ProviderSpec) (stri
 	addScalar("mixed-port", o.SocksPort)
 	addScalar("allow-lan", o.AllowLAN)
 	addScalar("mode", "rule")
+	if o.marker != "" {
+		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "proxy-groups"}, mustMarshalNode([]map[string]any{{"name": o.marker, "type": "select", "proxies": []string{"REJECT"}}}))
+	}
 	addScalar("log-level", o.LogLevel)
 	if o.Secret != "" {
 		addScalar("secret", o.Secret)
@@ -321,23 +330,11 @@ func (o *Options) localProxyURL(port int) string {
 
 // writeConfig 把生成的配置原子落到 WorkDir。
 func (o *Options) writeConfig(text string) (string, error) {
-	if err := os.MkdirAll(o.WorkDir, 0o755); err != nil {
+	if err := os.MkdirAll(o.WorkDir, 0o700); err != nil {
 		return "", fmt.Errorf("mihomo-pool: 创建 WorkDir 失败: %w", err)
 	}
 	final := filepath.Join(o.WorkDir, o.ConfigFile)
-	tmp := final + ".tmp"
-	if err := os.WriteFile(tmp, []byte(text), 0o600); err != nil {
-		return "", fmt.Errorf("mihomo-pool: 写配置失败: %w", err)
-	}
-	// Windows 下目标文件可能被占用，先删再改名
-	if err := os.Rename(tmp, final); err != nil {
-		_ = os.Remove(final)
-		if err2 := os.Rename(tmp, final); err2 != nil {
-			_ = os.Remove(tmp)
-			return "", fmt.Errorf("mihomo-pool: 落配置失败: %w", err)
-		}
-	}
-	return final, nil
+	return final, writePrivate(final, []byte(text))
 }
 
 func sanitizeFileName(s string) string {

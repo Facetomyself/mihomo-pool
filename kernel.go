@@ -81,6 +81,7 @@ func (k *Kernel) onBackendExit(err error) {
 	providers := k.providers
 	backoffN := k.restarts
 	gen := k.gen
+	opts := k.opts
 	k.mu.Unlock()
 
 	backoff := time.Duration(backoffN) * k.opts.RestartBackoff
@@ -98,11 +99,11 @@ func (k *Kernel) onBackendExit(err error) {
 		}
 		k.mu.Unlock()
 
-		text, bindings, rerr := k.opts.renderConfig(nodes, providers)
+		text, bindings, rerr := opts.renderConfig(nodes, providers)
 		if rerr != nil {
 			return
 		}
-		path, werr := k.opts.writeConfig(text)
+		path, werr := opts.writeConfig(text)
 		if werr != nil {
 			return
 		}
@@ -139,12 +140,15 @@ func (k *Kernel) Start(ctx context.Context, nodes []NodeSpec, providers []Provid
 	k.gen++
 	k.mu.Unlock()
 
-	text, bindings, err := k.opts.renderConfig(nodes, providers)
+	k.mu.Lock()
+	opts := k.opts
+	k.mu.Unlock()
+	text, bindings, err := opts.renderConfig(nodes, providers)
 	if err != nil {
 		k.setState(StateStopped)
 		return err
 	}
-	cfgPath, err := k.opts.writeConfig(text)
+	cfgPath, err := opts.writeConfig(text)
 	if err != nil {
 		k.setState(StateStopped)
 		return err
@@ -243,15 +247,26 @@ func (k *Kernel) Reload(nodes []NodeSpec, providers []ProviderSpec) error {
 		return errors.New("mihomo-pool: 内核未运行，无法重载")
 	}
 
-	text, bindings, err := k.opts.renderConfig(nodes, providers)
+	k.mu.Lock()
+	opts := k.opts
+	k.mu.Unlock()
+	text, bindings, err := opts.renderConfig(nodes, providers)
 	if err != nil {
 		return err
 	}
-	path, err := k.opts.writeConfig(text)
+	path, err := opts.writeConfig(text)
 	if err != nil {
 		return err
 	}
 
+	if err := k.backend.Reload(context.Background(), []byte(text), path); err != nil {
+		if k.backend.Name() != "process" {
+			return err
+		}
+		if err2 := newControl(opts).SetConfigPath(context.Background(), path); err2 != nil {
+			return errors.Join(err, err2)
+		}
+	}
 	k.mu.Lock()
 	k.configPath = path
 	k.bindings = bindings
@@ -259,7 +274,7 @@ func (k *Kernel) Reload(nodes []NodeSpec, providers []ProviderSpec) error {
 	k.providers = providers
 	k.mu.Unlock()
 
-	return k.backend.Reload(context.Background(), []byte(text), path)
+	return nil
 }
 
 // Status 返回状态快照。

@@ -144,16 +144,16 @@ func TestExecutorRetriesOnNextNode(t *testing.T) {
 
 	// 坏节点应被记账：单次失败只降权不算死，连续失败才踢出候选
 	badNode, _ := p.Nodes().Get("bad")
-	if badNode.failCount.Load() == 0 {
+	if badNode.runtimeStats().failCount.Load() == 0 {
 		t.Fatal("坏节点未记录失败")
 	}
-	if goodNode, _ := p.Nodes().Get("good"); goodNode.failCount.Load() != 0 {
-		t.Fatalf("好节点不应有失败记录: %d", goodNode.failCount.Load())
+	if goodNode, _ := p.Nodes().Get("good"); goodNode.runtimeStats().failCount.Load() != 0 {
+		t.Fatalf("好节点不应有失败记录: %d", goodNode.runtimeStats().failCount.Load())
 	}
 	if badNode.Score() <= goodNode2Score(p, "good") {
 		t.Fatalf("坏节点分数未降权: bad=%d", badNode.Score())
 	}
-	badNode.failCount.Store(3)
+	badNode.runtimeStats().failCount.Store(3)
 	if badNode.Healthy() {
 		t.Fatal("连续失败 3 次后不应判定为健康")
 	}

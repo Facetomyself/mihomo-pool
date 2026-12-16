@@ -31,7 +31,6 @@ func runStart(argv []string) int {
 		strategy  string
 		workers   int
 		perNode   int
-		daemonOut string
 	)
 	fs.StringVar(&subURL, "sub", "", "订阅地址，启动时拉取并生成节点")
 	fs.StringVar(&nodesFile, "nodes", "", "节点 JSON 文件")
@@ -39,7 +38,6 @@ func runStart(argv []string) int {
 	fs.StringVar(&strategy, "strategy", string(mihomopool.StrategyLeastInflight), "分发策略")
 	fs.IntVar(&workers, "workers", 32, "并发 worker 数")
 	fs.IntVar(&perNode, "per-node", 4, "单节点在飞上限")
-	fs.StringVar(&daemonOut, "ready-file", "", "就绪后把状态 JSON 写到这个文件")
 
 	if err := fs.Parse(argv); err != nil {
 		return 2
@@ -53,12 +51,32 @@ func runStart(argv []string) int {
 		return fail(err.Error(), nil)
 	}
 
-	nodes, nerr := loadNodes(ctx, subURL, nodesFile, mihomopool.ParseOptions{})
+	subURL, err = resolveSubscription(subURL, cf.subFile)
+	if err != nil {
+		return fail(err.Error(), nil)
+	}
+	var report any
+	var nodes []mihomopool.NodeSpec
+	var nerr error
+	if subURL != "" {
+		if nodesFile != "" {
+			return fail("choose one node source", nil)
+		}
+		nodes, report, nerr = mihomopool.FetchSubscriptionWithReport(ctx, subURL, mihomopool.FetchOptions{})
+	} else {
+		nodes, nerr = loadNodes(ctx, "", nodesFile, mihomopool.ParseOptions{})
+	}
 	if nerr != nil {
 		return fail("加载节点失败: "+nerr.Error(), nil)
 	}
 
+	if _, err := mihomopool.ParseStrategy(strategy); err != nil {
+		return fail(err.Error(), nil)
+	}
 	if err := pool.Start(ctx, nodes, parseProviders(providers)); err != nil {
+		if cf.subFile != "" {
+			return fail("kernel rejected private input or listener verification failed", map[string]any{"subscription": report})
+		}
 		return fail("启动内核失败: "+err.Error(), map[string]any{
 			"hint": "检查 -bin 指向的 mihomo、-base 起的端口是否空闲",
 		})
@@ -81,23 +99,20 @@ func runStart(argv []string) int {
 	}
 
 	ready := map[string]any{
-		"ok":         true,
-		"kind":       "ready",
-		"pid":        os.Getpid(),
-		"kernel_pid": st.PID,
-		"version":    st.Version,
-		"state":      string(st.State),
-		"nodes":      st.Nodes,
-		"ports":      ports,
-		"node_ports": nodePorts,
-		"protocol":   protocolVersion,
+		"ok":           true,
+		"generation":   st.Generation,
+		"kind":         "ready",
+		"subscription": report,
+		"pid":          os.Getpid(),
+		"kernel_pid":   st.PID,
+		"version":      st.Version,
+		"state":        string(st.State),
+		"nodes":        st.Nodes,
+		"ports":        ports,
+		"node_ports":   nodePorts,
+		"protocol":     protocolVersion,
 	}
 	emit(ready)
-
-	if daemonOut != "" {
-		b, _ := jsonMarshalIndent(ready)
-		_ = os.WriteFile(daemonOut, b, 0o644)
-	}
 
 	// 阻塞直到收到信号
 	sigCh := make(chan os.Signal, 1)
@@ -147,13 +162,14 @@ func runStatus(argv []string) int {
 
 	st := pool.Status(ctx)
 	writeJSON(map[string]any{
-		"ok":        true,
-		"kind":      "status",
-		"state":     string(st.State),
-		"pid":       st.PID,
-		"version":   st.Version,
-		"nodes":     st.Nodes,
-		"healthy":   st.Healthy,
+		"ok":         true,
+		"kind":       "status",
+		"state":      string(st.State),
+		"pid":        st.PID,
+		"version":    st.Version,
+		"nodes":      st.Nodes,
+		"healthy":    st.Healthy,
+		"generation": st.Generation, "measured": st.Measured, "untested": st.Untested, "stale": st.Stale, "failed": st.Failed, "last_probe": st.LastProbe,
 		"ports":     st.Ports,
 		"strategy":  string(st.Strategy),
 		"config":    st.Config,
@@ -240,7 +256,11 @@ func runHealth(argv []string) int {
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	pool, stop, err := openPool(ctx, cf.toOptions(), *subURL, *nodesFile, mihomopool.ParseOptions{})
+	resolved, rerr := resolveSubscription(*subURL, cf.subFile)
+	if rerr != nil {
+		return fail(rerr.Error(), nil)
+	}
+	pool, stop, err := openPool(ctx, cf.toOptions(), resolved, *nodesFile, mihomopool.ParseOptions{})
 	if err != nil {
 		return fail(err.Error(), nil)
 	}
@@ -256,13 +276,16 @@ func runHealth(argv []string) int {
 	detail := make([]map[string]any, 0, len(h.Detail))
 	for _, d := range h.Detail {
 		detail = append(detail, map[string]any{
-			"node": d.Node, "delay_ms": d.DelayMS, "ok": d.OK, "error": d.Error,
+			"node": d.Node, "delay_ms": d.DelayMS, "kind": d.Kind, "applied": d.Applied, "ok": d.OK, "error": d.Error,
 		})
 	}
 	writeJSON(map[string]any{
-		"ok": true, "kind": "health", "state": string(h.State),
+		"ok": h.OK, "kind": "health", "state": string(h.State),
 		"version": h.Version, "nodes": h.Nodes, "healthy": h.Healthy, "detail": detail,
 	}, *pretty)
+	if !h.OK {
+		return 1
+	}
 	return 0
 }
 
@@ -284,7 +307,11 @@ func runNodes(argv []string) int {
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	pool, stop, err := openPool(ctx, cf.toOptions(), *subURL, *nodesFile,
+	resolved, rerr := resolveSubscription(*subURL, cf.subFile)
+	if rerr != nil {
+		return fail(rerr.Error(), nil)
+	}
+	pool, stop, err := openPool(ctx, cf.toOptions(), resolved, *nodesFile,
 		mihomopool.ParseOptions{KeepInfoNodes: *keepInfo, KeepDuplicates: *keepDupes})
 	if err != nil {
 		return fail(err.Error(), nil)
@@ -376,7 +403,7 @@ func openPool(ctx context.Context, o mihomopool.Options, subURL, nodesFile strin
 		if aerr := pool.Attach(ctx); aerr != nil {
 			return nil, func() {}, fmt.Errorf("连接内核失败: %w（提示：给 -sub 或 -nodes 让它自己托管内核）", aerr)
 		}
-		return pool, func() {}, nil
+		return pool, func() { stopPool(pool) }, nil
 	}
 
 	nodes, lerr := loadNodes(ctx, subURL, nodesFile, po)

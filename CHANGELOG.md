@@ -18,11 +18,14 @@
 - **发行版本**（git tag，如 `v1.0.0`）：打进二进制，`mihomo-pool version` 的 `cli_version`
 - **库 API 版本**（`options.go` 里的 `Version` 常量）：`lib_version`，只在不兼容改动时跳
 
-发版由 GoReleaser 自动完成，见 [`.goreleaser.yaml`](.goreleaser.yaml)。
-变更日志的发布段由 GitHub Release 自动生成（只看 `feat` / `fix` / `perf` 提交），
-本文件用于人工维护「升级要注意什么」。
+本地验证和发布见 [RELEASING.md](RELEASING.md)。推送不触发构建或发布。
 
 ## [Unreleased]
+
+- 统一执行预算，节点并发原子预留；批量结果按完成顺序交付。CLI 增量输入、Python 有界 `imap`、取消及关闭修正。
+- `ReadyFile` schema 2 结合控制面代次校验独立端口；没有可验证端口不再隐式直连。升级旧服务请先读 [迁移与回滚](RUNTIME.md)。
+- 新增控制口令与订阅的文件参数、解析统计、VLESS 与原生差分测试、区分过期和未测的探测状态。
+- 新增固定内核的隔离同步构建、双出口回环验收、Linux 用户服务模板及维护说明。工作流仅允许手动 Linux 检查。
 
 ## [1.2.0] - 2026-11-20
 

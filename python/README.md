@@ -83,6 +83,46 @@ async with Pool(binary_mihomo="/usr/local/bin/mihomo", nodes_file="nodes.json") 
     r = await pool.get("https://example.com")
 ```
 
+## 大批量：完成顺序与输入顺序
+
+`imap` 返回异步迭代器，按完成顺序逐项产出 `Response`；`map` 返回按输入顺序排列的列表。两者都接受同步或异步 URL 迭代源，支持 `get` 的关键字参数。同步迭代器的 `next()` 不应阻塞事件循环；有等待的输入请用异步生成器。
+
+```python
+async def consume(pool, urls):
+    stream = pool.imap(urls, concurrency=16, skip_body=True)
+    try:
+        async for response in stream:
+            print(response.status)
+            if not response.ok:
+                break
+    finally:
+        await stream.aclose()  # 提前 break 时及时取消剩余 Python 任务
+
+async def collect(pool, urls):
+    return await pool.map(urls, concurrency=16)
+```
+
+窗口从读取 URL 前开始占用，在消费者取走结果、继续迭代时释放。`concurrency` 省略或非正数时跟随 `workers`（至少 1）。`imap` 不保存历史结果；`map` 仅限制任务数，完整结果列表仍占 O(n) 内存。`gather(coros, return_exceptions=False)` 保留 `asyncio.gather` 语义，一次投递所有协程，不适合无限输入。
+
+Python 侧 `request_timeout`（秒）覆盖等待写管道和回包；`timeout_ms` 是请求的 Go 侧超时。取消、超时或进程退出会清理对应的等待项，迟到的响应不会复用。已经写给 Go 的请求不保证被撤销。离开 `async with` 或 `await pool.aclose()` 会关闭子进程。
+
+## 文件参数
+
+`Pool(...)`、`call(...)` 和 `batch(...)` 都支持同一组可选关键字，只向子进程传递路径，不由 Python 展开文件内容：
+
+| Python | CLI | 用途 |
+|---|---|---|
+| `ready_file` | `-ready-file` | 指定就绪文件 |
+| `secret_file` | `-secret-file` | 指定控制面口令文件 |
+| `sub_file` | `-sub-file` | 从文件读取订阅地址 |
+
+`Pool` 不要同时传 `secret` 与 `secret_file`，或同时传 `subscription` 与 `sub_file`。文件权限、内容及组合由匹配版本的 CLI 校验。连接已有内核时显式传 `no_kernel=True`；指定就绪文件或口令后，连接失败不会回退到直连。
+
+```python
+async with Pool(no_kernel=True, ready_file="/run/my-pool/ready.json") as pool:
+    print(pool.node_count)
+```
+
 ## 同步用法
 
 ```python
@@ -170,14 +210,14 @@ await pool.ping()                  # 存活探测
 from mihomo_pool import call, batch
 
 r = call("https://example.com", binary_mihomo="/usr/local/bin/mihomo",
-         nodes_file="nodes.json", retries=2)
+         sub_file="/run/my-pool/sub.url", retries=2)
 print(r.status, r.text)
 
 results = batch([
     {"url": "https://example.com/a"},
     {"url": "https://example.com/b", "tag": "B"},
 ], workers=32, per_node=8, binary_mihomo="/usr/local/bin/mihomo",
-   nodes_file="nodes.json")
+   sub_file="/run/my-pool/sub.url")
 ```
 
 `call`/`batch` 每次起一个短命进程，适合低频场景。高频请用 `Pool`。
@@ -190,14 +230,14 @@ results = batch([
 |---|---|---|
 | `workers` | Go 侧 | 同时执行的请求数上限 |
 | `per_node` | Go 侧 | 单个节点同时处理的请求数上限 |
-| `concurrency` | Python 侧 | `pool.map()` 里同时在飞的协程数 |
+| `concurrency` | Python 侧 | `pool.map()` / `pool.imap()` 的每次调用窗口 |
 
 `pool.gather()` 不做 Python 侧限流——它一次把所有协程都投递出去，
 真正的并发由 Go 的 worker 池卡住。所以要控总量，用 `pool.map(concurrency=N)`
 或在 Go 侧调小 `workers`。
 
 **背压**：Go 侧有 `max_inflight`（默认 `workers*8`），在途请求满了就暂停读 stdin，
-Python 的写入会被管道阻塞，不会把内存打爆。
+Python 端异步等待写管道；它不限制调用方事先创建的协程和输入列表，应用仍应使用有界窗口。
 
 ## 协议细节
 
@@ -230,16 +270,18 @@ echo '{"id":"1","op":"request","url":"https://example.com"}' | mihomo-pool serve
 mihomo-pool call -nodes nodes.json https://example.com
 
 # 批量（stdin 可以是 JSON 数组、JSONL、或纯 URL 行）
-cat urls.txt | mihomo-pool batch -nodes nodes.json -workers 64 -per-node 8 > out.jsonl
+cat urls.txt | mihomo-pool batch -nodes nodes.json -workers 64 -per-node 8 > out.json
 
-# 流式：边完成边输出
-cat urls.txt | mihomo-pool batch -stream -nodes nodes.json
+# 流式：窗口按尚未输出的请求计数，默认跟随 workers
+mihomo-pool batch -stream -window 16 -nodes nodes.json < urls.txt > out.jsonl
 
 # 查状态
 mihomo-pool status
 mihomo-pool nodes
 mihomo-pool health -concurrency 32
 ```
+
+`batch -stream` 增量解析 JSON 数组、JSONL、纯 URL 行，不等窗口填满或 EOF 才输出。行输入以换行结束，数组对象可在闭合 `]` 前输出；完整输入仍须正确结束。流式按完成顺序写 JSONL，保留显式 `id` 和 `tag`，缺省 `id` 使用全局 `#序号`（从 0 开始）；为限制内存，流式不做全局 id 去重，需要唯一 id 时请由调用方提供。收集模式按输入顺序返回数组，对重复 id 自动消歧。单条失败产生错误记录、最终以非零状态退出；流中途解析失败时已输出的行仍有效，诊断写 stderr。请勿将流式输出写回输入文件。
 
 全局参数放在子命令前后都行：
 

@@ -9,20 +9,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-)
 
-// 异步高并发执行器。
-//
-// 语义：
-//   - 任务从 channel 进来，固定数量的 worker 消费，goroutine 数受控
-//   - 每个请求按策略挑一个节点，占用它的独立端口，互不干扰
-//   - 单节点在飞数超过上限时，该节点从候选里被剔除（不是排队等它）
-//   - 失败按 Retries 次数重试，每次换一个节点，并记账降权
-//   - 结果通过回调或 channel 交付，不无限缓冲
+	"golang.org/x/net/http/httpguts"
+)
 
 // Request 是一次要执行的 HTTP 请求。
 type Request struct {
@@ -42,7 +36,7 @@ type Request struct {
 	Filter NodeFilter
 	// HashKey 给 StrategyHash 用；为空时用 URL。
 	HashKey string
-	// AllowDirect 所有节点都失败时是否允许直连兜底。默认 false。
+	// AllowDirect 仅在池为空或代理传输失败时允许直连。默认 false。
 	AllowDirect bool
 	// Tag 业务标签，原样带回结果。
 	Tag string
@@ -80,10 +74,10 @@ func (r *Response) OK() bool {
 type ExecutorConfig struct {
 	// Workers 并发 worker 数，默认 32。
 	Workers int
-	// PerNode 单节点最大在飞请求数，默认 4（0 表示不限）。
+	// PerNode 单节点最大在飞请求数，默认 4（负数表示不限）。
 	PerNode int
 	// Queue 任务缓冲长度，默认 Workers*4。
-	// 仅在构造时生效；Configure 不会再调整缓冲容量。
+	// 空闲时通过 Configure 调整。
 	Queue int
 	// DefaultTimeout 单个请求的默认超时，默认 20s。
 	DefaultTimeout time.Duration
@@ -113,476 +107,625 @@ func (c *ExecutorConfig) normalize() {
 	}
 }
 
-// Executor 是固定的 worker 池。
+// Executor 的所有入口共用 Workers 个执行名额。mu 的读锁保护一次投递，
+// Configure/Close 持写锁更换或关闭队列。worker 不依赖 mu 或业务回调。
 type Executor struct {
-	pool *Pool
-	cfg  atomic.Pointer[ExecutorConfig]
-
-	jobs   chan *task
-	wg     sync.WaitGroup
-	closed atomic.Bool
-
-	// 传输层缓存：同一个代理地址复用同一个 Transport，避免连接池碎片化
-	trMu sync.Mutex
-	trs  map[string]http.RoundTripper
-
-	// 在飞统计
-	inflight atomic.Int64
-
-	// wg/quit 管理 worker 池生命周期；mu 保护 quit 的重建与配置切换
-	mu   sync.Mutex
-	quit chan struct{}
-
-	// quota 按订阅限制在飞占比（订阅池启用时生效）
+	pool  *Pool
+	cfg   atomic.Pointer[ExecutorConfig]
 	quota *quotaTracker
+	trMu  sync.RWMutex
+	trs   map[string]http.RoundTripper
+
+	mu          sync.RWMutex
+	jobs        chan *task
+	wake        chan struct{}        // 每个排队任务一个通知，通知不等于出队
+	slots       chan context.Context // worker 与同步快速路径共用的执行名额
+	cancelSlots []context.CancelFunc
+	wg          sync.WaitGroup
+	pending     atomic.Int64 // 已投递但尚未处理完的任务（含等待名额及退避）
+	life        context.Context
+	cancel      context.CancelFunc
+	closeOnce   sync.Once
+
+	inflight, peak, retries, completed, queueNanos atomic.Int64
+	failures                                       [7]atomic.Int64
 }
 
 type task struct {
-	req  *Request
-	out  chan<- *Response
-	done func(*Response)
-	ctx  context.Context
+	req        *Request
+	ctx        context.Context
+	out        chan<- *Response
+	queued     time.Time
+	single     bool
+	stopQueued func() bool
 }
 
-// newExecutor 构造执行器（worker 在第一次 Run/Start 时拉起）。
+var errExecutorClosed = errors.New("mihomo-pool: Executor 已关闭")
+
 func newExecutor(p *Pool) *Executor {
-	cfg := ExecutorConfig{}
-	cfg.normalize()
-	e := &Executor{
-		pool:  p,
-		trs:   make(map[string]http.RoundTripper),
-		quota: newQuotaTracker(),
-	}
-	e.cfg.Store(&cfg)
-	e.jobs = make(chan *task, cfg.Queue)
-	e.mu.Lock()
-	e.startLocked()
-	e.mu.Unlock()
+	life, cancel := context.WithCancel(context.Background())
+	e := &Executor{pool: p, quota: newQuotaTracker(), life: life, cancel: cancel}
+	e.Configure(ExecutorConfig{})
 	return e
 }
 
-// Configure 允许在空闲时调整并发参数。
-//
-// jobs 队列在整个生命周期内只有一条：重建队列会丢弃已缓冲的任务
-// 并让持有旧队列引用的生产者永久阻塞，所以这里只换配置与 worker 数。
+// Configure 仅在空闲时切换队列、worker 和传输层。正在提交、排队和重试也算忙。
 func (e *Executor) Configure(cfg ExecutorConfig) {
 	cfg.normalize()
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed.Load() || e.inflight.Load() > 0 {
+	// 不阻塞正在提交的任务。若仅有 Stats 读锁，下一次空闲配置仍可生效。
+	if !e.mu.TryLock() {
 		return
 	}
-	e.stopLocked()
+	if e.life.Err() != nil || e.pending.Load() != 0 {
+		e.mu.Unlock()
+		return
+	}
+	if e.jobs != nil {
+		close(e.wake)
+		close(e.jobs)
+		e.wg.Wait()
+	}
+	old := e.detachTransports()
 	e.cfg.Store(&cfg)
+	e.jobs = make(chan *task, cfg.Queue)
+	e.wake = make(chan struct{}, cfg.Queue)
+	// 每个名额拥有独立的关闭上下文，避免所有请求同时操作同一个父上下文的子表。
+	for _, cancel := range e.cancelSlots {
+		cancel()
+	}
+	e.cancelSlots = make([]context.CancelFunc, cfg.Workers)
+	e.slots = make(chan context.Context, cfg.Workers)
+	for i := range e.cancelSlots {
+		slot, cancel := context.WithCancel(e.life)
+		e.cancelSlots[i] = cancel
+		e.slots <- slot
+	}
 	e.startLocked()
+	e.mu.Unlock()
+	closeTransports(old)
 }
 
-// Start 确保 worker 已拉起。
+// Start 保留兼容性，构造时已启动；Close 后不可重启。
 func (e *Executor) Start() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.startLocked()
+	// newExecutor 同步启动 worker；重复 Start（包括 Close 之后）均幂等。
 }
 
 func (e *Executor) startLocked() {
-	if e.quit != nil {
-		return
-	}
 	workers := e.cfg.Load().Workers
 	e.wg.Add(workers)
-	e.quit = make(chan struct{})
-	quit := e.quit
-	jobs := e.jobs
 	for i := 0; i < workers; i++ {
-		go func() {
-			defer e.wg.Done()
-			for {
-				select {
-				case <-quit:
-					return
-				case t, ok := <-jobs:
-					if !ok {
-						return
-					}
-					ctx := t.ctx
-					if ctx == nil {
-						ctx = context.Background()
-					}
-					resp := e.executeWithContext(ctx, t.req)
-					if t.done != nil {
-						t.done(resp)
-					}
-					if t.out != nil {
-						t.out <- resp
-					}
-				}
-			}
-		}()
+		go e.worker(e.jobs)
 	}
 }
 
-// stopWorkers 关掉当前 worker 池。
-//
-// 用 quit 通道而不是 close(jobs)：jobs 可能仍有生产者在写，
-// 关闭会直接 panic。worker 收到 quit 后把手上正在处理的请求做完再退出。
-func (e *Executor) stopWorkers() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.stopLocked()
-}
-
-// stopLocked 关掉 worker 池；调用方必须持有 e.mu。
-func (e *Executor) stopLocked() {
-	quit := e.quit
-	e.quit = nil
-	if quit == nil {
-		return
-	}
-	close(quit)
-	e.wg.Wait()
-}
-
-// Close 停止执行器。
-func (e *Executor) Close() {
-	if e.closed.Swap(true) {
-		return
-	}
-	e.stopWorkers()
-
-	e.trMu.Lock()
-	for _, tr := range e.trs {
-		if t, ok := tr.(*http.Transport); ok {
-			t.CloseIdleConnections()
+func (e *Executor) worker(jobs <-chan *task) {
+	defer e.wg.Done()
+	// 先取通知，再等执行名额，最后才从 jobs 出队。所有 worker 都在等
+	// 内联调用归还名额时，队列容量仍精确等于 Queue，不藏额外的待执行任务。
+	for range e.wake {
+		slot := <-e.slots
+		t := <-jobs
+		e.queueNanos.Add(int64(time.Since(t.queued)))
+		if t.stopQueued != nil && !t.stopQueued() {
+			// 排队时已取消，结果由取消回调交付；不再读取请求内容。
+			e.record(&Response{Err: t.ctx.Err()})
+			e.slots <- slot
+			e.pending.Add(-1)
+			continue
+		}
+		r := e.executeWithContext(t.ctx, t.req, slot)
+		e.record(r)
+		e.slots <- slot
+		e.pending.Add(-1)
+		// 单发有独占缓冲；批量共享缓冲容量覆盖整个提交窗口。
+		t.out <- r
+		if t.single {
+			close(t.out)
 		}
 	}
-	e.trs = make(map[string]http.RoundTripper)
-	e.trMu.Unlock()
 }
 
-// Do 同步执行一个请求（内部仍走 worker 池语义，用于单发场景）。
-func (e *Executor) Do(ctx context.Context, req *Request) *Response {
-	if e.closed.Load() {
-		return &Response{Tag: req.Tag, Err: errors.New("mihomo-pool: Executor 已关闭")}
+// Close 先唤醒投递者、名额等待者和正在传输的请求，再关闭队列。
+// worker 逐个结清已接收的单发任务，无需等待 RunAsync 的消费者。
+func (e *Executor) Close() {
+	e.closeOnce.Do(func() {
+		e.cancel()
+		e.mu.Lock()
+		close(e.wake)
+		close(e.jobs)
+		e.mu.Unlock()
+		e.wg.Wait()
+		e.clearTransports()
+	})
+}
+
+// clearTransports 先摘除旧缓存，再在锁外释放连接。路由切换时由调用方持有 routeMu 写锁。
+func (e *Executor) clearTransports() { closeTransports(e.detachTransports()) }
+func (e *Executor) detachTransports() map[string]http.RoundTripper {
+	e.trMu.Lock()
+	old := e.trs
+	e.trs = make(map[string]http.RoundTripper)
+	e.trMu.Unlock()
+	return old
+}
+func closeTransports(old map[string]http.RoundTripper) {
+	for _, tr := range old {
+		if c, ok := tr.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
 	}
+}
+
+func (e *Executor) stopped(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.life.Err() != nil {
+		return errExecutorClosed
+	}
+	return nil
+}
+
+// offer 同时监听空闲队列和已完成任务，避免队列满时阻塞回调。
+// t 为 nil 表示窗口已满或已提交全部任务，只收不发。
+func (e *Executor) offer(ctx context.Context, t *task, ready <-chan *Response) (*Response, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if err := e.stopped(ctx); err != nil {
+		return nil, err
+	}
+	var jobs chan *task
+	if t != nil {
+		jobs = e.jobs
+		e.pending.Add(1)
+	}
+	var r *Response
+	var err error
+	select {
+	case jobs <- t:
+		// wake 的容量和 jobs 相同，每次出队之前都必先取走一个通知。
+		e.wake <- struct{}{}
+		return nil, nil
+	case r = <-ready:
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-e.life.Done():
+		err = errExecutorClosed
+	}
+	if t != nil {
+		e.pending.Add(-1)
+	}
+	return r, err
+}
+
+// tryInline 仅在没有已排队的请求且有空闲名额时借用调用方 goroutine。
+// 在读锁内登记生命周期，随后即可释放读锁；关闭和重配会等到调用退出。
+func (e *Executor) tryInline() context.Context {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.life.Err() != nil || len(e.jobs) != 0 {
+		return nil
+	}
+	select {
+	case slot := <-e.slots:
+		// 名额获取过程中有任务入队时，优先让已排队任务执行。
+		if len(e.jobs) != 0 {
+			e.slots <- slot
+			return nil
+		}
+		e.pending.Add(1)
+		e.wg.Add(1)
+		return slot
+	default:
+		return nil
+	}
+}
+
+// Do 与异步入口共用并发上限，繁忙时走相同的有界队列。
+func (e *Executor) Do(ctx context.Context, req *Request) *Response {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// 直接在当前 goroutine 执行，避免单发场景多一次调度
-	return e.executeWithContext(ctx, req)
+	if slot := e.tryInline(); slot != nil {
+		defer func() { e.slots <- slot; e.pending.Add(-1); e.wg.Done() }()
+		r := e.executeWithContext(ctx, req, slot)
+		e.record(r)
+		return r
+	}
+	out, err := e.Submit(ctx, req)
+	if err != nil {
+		r := &Response{Err: err}
+		if req != nil {
+			r.Tag = req.Tag
+		}
+		return r
+	}
+	return <-out
 }
 
-// Submit 异步提交一个请求，返回结果通道（缓冲 1，不会阻塞 worker）。
+// Submit 返回缓冲 1 的结果通道，始终交付一个终态后关闭。
 func (e *Executor) Submit(ctx context.Context, req *Request) (<-chan *Response, error) {
-	if e.closed.Load() {
-		return nil, errors.New("mihomo-pool: Executor 已关闭")
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	out := make(chan *Response, 1)
-	t := &task{req: req, out: out, ctx: ctx}
-	select {
-	case e.jobs <- t:
-		return out, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	t := &task{ctx: ctx, req: req, queued: time.Now(), out: out, single: true}
+	if ctx.Done() != nil {
+		var tag string
+		if req != nil {
+			tag = req.Tag
+		}
+		t.stopQueued = context.AfterFunc(ctx, func() { out <- &Response{Tag: tag, Err: ctx.Err()}; close(out) })
 	}
+	if _, err := e.offer(ctx, t, nil); err != nil {
+		if t.stopQueued != nil {
+			t.stopQueued()
+		}
+		return nil, err
+	}
+	return out, nil
 }
 
-// ForEach 批量执行：把 reqs 投递进 worker 池，边完成边回调。
-//
-// 每个任务自带一条缓冲 1 的结果通道，worker 永不阻塞在共享通道上；
-// 在途任务数受 worker 数约束，所以不会一次起 N 个 goroutine。
-// 回调在调用方 goroutine 里串行执行。
+// ForEach 在调用方 goroutine 按完成顺序串行回调。未收结果数始终不超过
+// Workers + min(Queue, Workers)。回调慢时只阻塞这个批次，不占住 worker。
 func (e *Executor) ForEach(ctx context.Context, reqs []*Request, fn func(*Response)) error {
 	if len(reqs) == 0 {
 		return nil
 	}
-	if fn == nil {
-		fn = func(*Response) {}
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if e.closed.Load() {
-		return errors.New("mihomo-pool: Executor 已关闭")
+	if err := e.stopped(ctx); err != nil {
+		return err
 	}
-
-	type pending struct {
-		idx int
-		ch  <-chan *Response
-	}
-	inbox := make(chan pending, len(reqs))
-	go func() {
-		defer close(inbox)
-		for i, r := range reqs {
-			if r == nil {
+	cfg := e.cfg.Load()
+	ready := make(chan *Response, min(len(reqs), cfg.Workers+min(cfg.Queue, cfg.Workers)))
+	var next *task
+	pending := 0
+	for len(reqs) > 0 || next != nil || pending > 0 {
+		if err := e.stopped(ctx); err != nil {
+			return err
+		}
+		if next == nil && pending < cap(ready) && len(reqs) > 0 {
+			req := reqs[0]
+			reqs = reqs[1:]
+			if req == nil {
 				continue
 			}
-			ch := make(chan *Response, 1)
-			t := &task{req: r, out: ch, ctx: ctx}
-			select {
-			case e.jobs <- t:
-				inbox <- pending{idx: i, ch: ch}
-			case <-ctx.Done():
-				return
-			}
+			next = &task{req: req, ctx: ctx, out: ready, queued: time.Now()}
 		}
-	}()
-
-	var submitErr error
-	for p := range inbox {
-		select {
-		case resp := <-p.ch:
-			fn(resp)
-		case <-ctx.Done():
-			submitErr = ctx.Err()
-			// 继续把已投递的任务收完，避免回调和 worker 悬空
-			for rest := range inbox {
-				<-rest.ch
-			}
-			return submitErr
+		r, err := e.offer(ctx, next, ready)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			pending++
+			next = nil
+			continue
+		}
+		pending--
+		if err := e.stopped(ctx); err != nil {
+			return err
+		}
+		if fn != nil {
+			fn(r)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		submitErr = err
-	}
-	return submitErr
+	return e.stopped(ctx)
 }
 
-// RunAsync 是 ForEach 的完全异步版本：返回结果通道，由调用方消费。
-//
-// 通道容量等于请求数，所以 worker 永远不会因为消费者慢而阻塞。
+// RunAsync 用一个协调 goroutine 转交完成结果。提前停止消费时应取消 ctx。
 func (e *Executor) RunAsync(ctx context.Context, reqs []*Request) (<-chan *Response, error) {
-	if e.closed.Load() {
-		return nil, errors.New("mihomo-pool: Executor 已关闭")
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	out := make(chan *Response, len(reqs))
+	if err := e.stopped(ctx); err != nil {
+		return nil, err
+	}
+	out := make(chan *Response, min(len(reqs), e.cfg.Load().Workers))
 	go func() {
 		defer close(out)
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, e.cfg.Load().Workers*2)
-		for _, r := range reqs {
-			if r == nil {
-				continue
+		_ = e.ForEach(ctx, reqs, func(r *Response) {
+			select {
+			case out <- r:
+			case <-ctx.Done():
+			case <-e.life.Done():
 			}
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(req *Request) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				out <- e.executeWithContext(ctx, req)
-			}(r)
-		}
-		wg.Wait()
+		})
 	}()
 	return out, nil
 }
 
-// executeWithContext 是真正的执行逻辑：选节点 → 建 transport → 发请求 → 失败重试换节点。
-func (e *Executor) executeWithContext(ctx context.Context, req *Request) *Response {
-	start := time.Now()
-	resp := &Response{Tag: req.Tag}
+var (
+	errBodyRead       = errors.New("mihomo-pool: 读响应失败")
+	errInvalidRequest = errors.New("mihomo-pool: 请求无效")
+	errTransmission   = errors.New("mihomo-pool: 传输失败")
+	errNoRoute        = errors.New("mihomo-pool: 没有可用的独立代理节点")
+)
 
+func validEndpoint(u *url.URL) bool {
+	if u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		return err == nil && n != 0
+	}
+	return true
+}
+
+// 在任何代理记账或直连决策之前校验参数。每轮复制请求和重置正文，
+// 使重试既能重放 body 又不会携带上一轮的重定向状态。
+func prepareRequest(req *Request) (*http.Request, error) {
 	if req == nil || strings.TrimSpace(req.URL) == "" {
-		resp.Err = errors.New("mihomo-pool: URL 为空")
-		resp.Duration = time.Since(start)
-		return resp
+		return nil, fmt.Errorf("%w: URL 为空", errInvalidRequest)
 	}
-	method := req.Method
-	if method == "" {
-		method = http.MethodGet
+	var body io.Reader
+	if len(req.Body) > 0 {
+		body = bytes.NewReader(req.Body)
 	}
-	timeout := req.Timeout
+	r, err := http.NewRequest(req.Method, req.URL, body)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidRequest, err)
+	}
+	if !validEndpoint(r.URL) || r.URL.Scheme != "http" && r.URL.Scheme != "https" {
+		return nil, fmt.Errorf("%w: 需要完整的 HTTP(S) URL", errInvalidRequest)
+	}
+	for k, v := range req.Header {
+		if !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(v) {
+			return nil, fmt.Errorf("%w: 请求头非法", errInvalidRequest)
+		}
+		r.Header.Set(k, v)
+	}
+	if r.Header.Get("User-Agent") == "" {
+		r.Header.Set("User-Agent", "mihomo-pool/1.0")
+	}
+	if r.Header.Get("Accept") == "" {
+		r.Header.Set("Accept", "*/*")
+	}
+	return r, nil
+}
+
+func (e *Executor) executeWithContext(ctx context.Context, req *Request, slot context.Context) (resp *Response) {
+	start := time.Now()
+	resp = &Response{}
+	defer func() { resp.Duration = time.Since(start) }()
+	if req != nil {
+		resp.Tag = req.Tag
+	}
+	if err := e.stopped(ctx); err != nil {
+		resp.Err = err
+		return
+	}
+	base, err := prepareRequest(req)
+	if err != nil {
+		resp.Err = err
+		return
+	}
 	cfg := e.cfg.Load()
+	timeout := req.Timeout
 	if timeout <= 0 {
 		timeout = cfg.DefaultTimeout
 	}
-	retries := req.Retries
-	if retries < 0 {
-		retries = 0
+	key := req.HashKey
+	if key == "" {
+		key = req.URL
 	}
-	maxBody := req.MaxBodyBytes
-	if maxBody <= 0 {
-		maxBody = 1 << 20
-	}
-	hashKey := req.HashKey
-	if hashKey == "" {
-		hashKey = req.URL
-	}
-
-	candidates := e.pool.nodes.Filter(req.Filter)
-	var lastErr error
-
-	for attempt := 0; attempt <= retries; attempt++ {
-		if attempt > 0 {
-			wait := time.Duration(attempt) * cfg.RetryBackoff
-			select {
-			case <-time.After(wait):
-			case <-ctx.Done():
-				resp.Err = ctx.Err()
-				resp.Attempts = attempt
-				resp.Duration = time.Since(start)
-				return resp
-			}
-		}
-
-		// 重试轮放宽健康要求：第一次失败后节点已被降权，
-		// 若仍按健康过滤会导致唯一节点时永远无候选，重试形同虚设。
-		pool := candidates
-		if attempt > 0 {
-			pool = relaxedCandidates(candidates)
-		}
-		pick, err := e.pickNode(pool, hashKey)
+	var tried map[string]bool
+	var direct, receivedHTTP bool
+	for {
+		// 这里仅在读锁下取得最新节点；满载、竞争失败或等待重试时不持锁。
+		n, err := e.route(ctx, req, key, tried, direct)
 		if err != nil {
-			lastErr = err
-			resp.Attempts = attempt + 1
-			continue
+			resp.Err = err
+			return
 		}
-
-		// 配额名额与在飞计数同生命周期；Acquire 失败也要配对，
-		// 否则 total 只减不增，配额上限会在长跑后漂移失效。
-		acquired := true
-		if e.quota != nil {
-			acquired = e.quota.Acquire(pick.Subscription)
-		}
-		pick.inflight.Add(1)
-		e.inflight.Add(1)
-		out, perr := e.roundTrip(ctx, pick.ProxyURL, method, req, timeout, maxBody)
-		pick.inflight.Add(-1)
-		e.inflight.Add(-1)
-		if e.quota != nil && acquired {
-			e.quota.Release(pick.Subscription)
-		}
-
-		// 5xx 视为该节点失败：这类错误几乎总是出口/上游的问题，
-		// 换节点重试才有意义。4xx 是请求本身的问题，直接返回。
-		if perr == nil && out != nil && out.Status >= 500 && attempt < retries {
-			perr = fmt.Errorf("mihomo-pool: 节点 %s 返回 %d", pick.Name, out.Status)
-		}
-
-		resp.Attempts = attempt + 1
-		resp.Node = pick.Name
-		resp.ProxyURL = pick.ProxyURL
-		resp.Duration = time.Since(start)
-
-		if perr == nil && out != nil {
-			pick.okCount.Add(1)
-			out.Tag = req.Tag
-			out.Node = pick.Name
-			out.ProxyURL = pick.ProxyURL
-			out.Attempts = resp.Attempts
-			out.Duration = resp.Duration
-			return out
-		}
-
-		// 失败：记账降权，下一轮自然排到后面
-		pick.failCount.Add(1)
-		pick.lastFail.Store(time.Now().UnixNano())
-		if perr != nil {
-			lastErr = perr
-		}
-	}
-
-	resp.Err = lastErr
-	if resp.Err == nil {
-		resp.Err = errors.New("mihomo-pool: 请求失败（所有节点）")
-	}
-
-	// 所有节点都失败时允许直连兜底：选不出节点与请求全失败都算。
-	if req.AllowDirect {
-		out, derr := e.roundTrip(ctx, "", method, req, timeout, maxBody)
-		if derr == nil && out != nil {
-			out.Tag = req.Tag
-			out.Node = "direct"
-			out.ProxyURL = ""
-			out.Attempts = resp.Attempts + 1
-			out.Duration = time.Since(start)
-			return out
+		if n == nil {
+			direct = true
+			resp.Node = "direct"
+			resp.ProxyURL = ""
+		} else {
+			resp.Node = n.Name
+			resp.ProxyURL = n.ProxyURL
+			if resp.Attempts > 0 {
+				e.retries.Add(1)
+			}
 		}
 		resp.Attempts++
-		if derr != nil {
-			resp.Err = fmt.Errorf("mihomo-pool: 节点全部失败(%v)，直连也失败: %v", lastErr, derr)
+		out, err := e.roundTrip(ctx, resp.ProxyURL, base, req, timeout, slot)
+		if stopped := e.stopped(ctx); stopped != nil {
+			err = stopped
 		}
-	}
-	resp.Duration = time.Since(start)
-	return resp
-}
-
-// pickNode 按在飞上限与策略选节点。
-//
-// 单节点在飞数达到 PerNode 上限时，从候选里剔除；
-// 全被剔除说明负载已满，返回错误让调用方退避而不是继续堆。
-func (e *Executor) pickNode(candidates []*Node, key string) (*Node, error) {
-	if len(candidates) == 0 {
-		return nil, errors.New("mihomo-pool: 筛选后没有候选节点")
-	}
-	usable := candidates
-	perNode := e.cfg.Load().PerNode
-	if perNode > 0 {
-		usable = make([]*Node, 0, len(candidates))
-		for _, n := range candidates {
-			if n.Inflight() < int64(perNode) {
-				usable = append(usable, n)
+		gateway := err == nil && (out.Status == http.StatusBadGateway || out.Status == http.StatusGatewayTimeout)
+		transportErr := errors.Is(err, errTransmission) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+		if n != nil {
+			stats := n.runtimeStats()
+			switch {
+			case gateway || transportErr:
+				stats.failCount.Add(1)
+				stats.lastFail.Store(time.Now().UnixNano())
+			case err == nil:
+				stats.okCount.Add(1)
+				stats.failCount.Store(0)
+				stats.lastFail.Store(0)
+			}
+			e.quota.releaseNode(n)
+		}
+		e.pool.routeMu.RUnlock()
+		if err == nil {
+			receivedHTTP = true
+			// HTTP 状态从不触发直连。保留 5xx 的节点间重试，只有网关故障计罚。
+			if direct || out.Status < 500 || resp.Attempts > req.Retries {
+				out.Tag = resp.Tag
+				out.Attempts = resp.Attempts
+				out.Node = resp.Node
+				out.ProxyURL = resp.ProxyURL
+				return out
+			}
+		} else {
+			if direct || !transportErr {
+				resp.Err = err
+				return
+			}
+			if resp.Attempts > req.Retries {
+				if req.AllowDirect && !receivedHTTP {
+					direct = true
+					continue
+				}
+				resp.Err = err
+				return
 			}
 		}
-		if len(usable) == 0 {
-			return nil, fmt.Errorf("mihomo-pool: 全部节点在飞已满（每节点上限 %d）", perNode)
+		if tried == nil {
+			tried = make(map[string]bool)
+		}
+		tried[n.Name] = true
+		if err := e.wait(ctx, nil, time.Duration(resp.Attempts)*cfg.RetryBackoff); err != nil {
+			resp.Err = err
+			return
 		}
 	}
-
-	// 订阅配额：剔除已超占比的订阅的节点
-	if e.quota != nil {
-		usable = e.quota.filterByQuota(usable)
-	}
-
-	return e.pool.disp.Load().Pick(usable, key)
 }
 
-// roundTrip 用指定代理发一次请求。
-func (e *Executor) roundTrip(ctx context.Context, proxyURL, method string, req *Request, timeout time.Duration, maxBody int64) (*Response, error) {
-	tr, err := e.transport(proxyURL)
+func (e *Executor) wait(ctx context.Context, available <-chan struct{}, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-available:
+		return nil
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-e.life.Done():
+		return errExecutorClosed
+	}
+}
+
+// route 成功时把 routeMu 读锁交给调用者；仅明确授权的直连返回 nil 节点。
+// 筛选不匹配、路由未就绪、代理配置错误以及名额不足均不能当成空池。
+func (e *Executor) route(ctx context.Context, req *Request, key string, tried map[string]bool, direct bool) (*Node, error) {
+	p := e.pool
+	for {
+		if err := e.stopped(ctx); err != nil {
+			return nil, err
+		}
+		if !p.routeMu.TryRLock() {
+			if err := e.wait(ctx, nil, time.Millisecond); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := p.checkRoute(); err != nil {
+			p.routeMu.RUnlock()
+			return nil, err
+		}
+		if direct {
+			return nil, nil
+		}
+		all := p.nodes.All()
+		if len(all) == 0 && req.AllowDirect && len(tried) == 0 {
+			return nil, nil
+		}
+		nodes := all[:0]
+		for _, n := range all {
+			if n != nil && strings.TrimSpace(n.ProxyURL) != "" && req.Filter.Match(n) && n.Healthy() {
+				nodes = append(nodes, n)
+			}
+		}
+		if len(nodes) == 0 {
+			p.routeMu.RUnlock()
+			return nil, errNoRoute
+		}
+		n, available, err := e.quota.reserve(nodes, e.cfg.Load().PerNode, p.disp.Load(), key, tried)
+		if n != nil {
+			return n, nil
+		}
+		p.routeMu.RUnlock()
+		if err != nil {
+			return nil, err
+		}
+		// 通知使常规释放立即可见；定时重查也能感知新增节点和路由变更。
+		if available != nil {
+			if err := e.wait(ctx, available, 50*time.Millisecond); err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
+// 只把真正来自 RoundTripper 的失败标为传输错误。重定向策略、请求
+// 校验和收到响应后的读错误都不能让请求换成直连重发。
+type observedTransport struct {
+	http.RoundTripper
+	received, failed bool
+}
+
+func (t *observedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(r)
+	t.received = t.received || resp != nil
+	t.failed = err != nil
+	return resp, err
+}
+
+func (e *Executor) roundTrip(ctx context.Context, proxy string, base *http.Request, req *Request, timeout time.Duration, slot context.Context) (*Response, error) {
+	tr, err := e.transport(proxy)
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Transport: tr, Timeout: timeout}
-
-	var bodyReader io.Reader
-	if len(req.Body) > 0 {
-		bodyReader = bytes.NewReader(req.Body)
+	if err = e.stopped(ctx); err != nil {
+		return nil, err
 	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	// Background 无用户值或截止时间，可直接继承执行器生命周期。
+	parent := ctx
+	if ctx == context.Background() {
+		parent = slot
+	}
+	reqCtx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-
-	hreq, err := http.NewRequestWithContext(reqCtx, method, req.URL, bodyReader)
+	if parent != slot {
+		stop := context.AfterFunc(slot, cancel)
+		defer stop()
+	}
+	r := base.WithContext(reqCtx)
+	if base.GetBody != nil {
+		r.Body, err = base.GetBody()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errInvalidRequest, err)
+		}
+	}
+	cur := e.inflight.Add(1)
+	defer e.inflight.Add(-1)
+	for peak := e.peak.Load(); cur > peak; peak = e.peak.Load() {
+		if e.peak.CompareAndSwap(peak, cur) {
+			break
+		}
+	}
+	observed := &observedTransport{RoundTripper: tr}
+	client := http.Client{Transport: observed}
+	resp, err := client.Do(r)
 	if err != nil {
-		return nil, fmt.Errorf("mihomo-pool: 构造请求失败: %w", err)
-	}
-	for k, v := range req.Header {
-		hreq.Header.Set(k, v)
-	}
-	if hreq.Header.Get("User-Agent") == "" {
-		hreq.Header.Set("User-Agent", "mihomo-pool/1.0")
-	}
-	if hreq.Header.Get("Accept") == "" {
-		hreq.Header.Set("Accept", "*/*")
-	}
-
-	resp, err := client.Do(hreq)
-	if err != nil {
-		return nil, err
+		if observed.failed && !observed.received {
+			return nil, fmt.Errorf("%w: %w", errTransmission, err)
+		}
+		return nil, fmt.Errorf("%w: %w", errInvalidRequest, err)
 	}
 	defer resp.Body.Close()
-
 	out := &Response{Status: resp.StatusCode, Header: resp.Header}
 	if req.SkipBody {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return out, nil
 	}
-	b, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-	if rerr != nil {
-		return nil, fmt.Errorf("mihomo-pool: 读响应失败: %w", rerr)
+	limit := req.MaxBodyBytes
+	if limit <= 0 {
+		limit = 1 << 20
 	}
-	if int64(len(b)) > maxBody {
-		b = b[:maxBody]
+	b, err := io.ReadAll(io.LimitReader(resp.Body, min(limit, int64(1<<63-2))+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errBodyRead, err)
+	}
+	if int64(len(b)) > limit {
+		b = b[:limit]
 		out.Truncated = true
 	}
 	out.Body = b
@@ -595,29 +738,33 @@ func (e *Executor) roundTrip(ctx context.Context, proxyURL, method string, req *
 // 同一个端口永远走同一个节点。直连（空串）用无代理 Transport。
 // cfg.Transport 返回的自定义 RoundTripper 按原样使用——它自己负责代理设置。
 func (e *Executor) transport(proxyURL string) (http.RoundTripper, error) {
-	e.trMu.Lock()
+	e.trMu.RLock()
 	if tr, ok := e.trs[proxyURL]; ok {
-		e.trMu.Unlock()
+		e.trMu.RUnlock()
 		return tr, nil
 	}
-	e.trMu.Unlock()
+	e.trMu.RUnlock()
 
+	var u *url.URL
+	if proxyURL != "" {
+		var err error
+		u, err = url.Parse(proxyURL)
+		if err != nil || !validEndpoint(u) {
+			return nil, errors.New("mihomo-pool: 代理地址无效")
+		}
+		switch u.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, fmt.Errorf("mihomo-pool: 不支持的代理协议 %q", u.Scheme)
+		}
+	}
 	var rt http.RoundTripper
 	if cfg := e.cfg.Load(); cfg.Transport != nil {
 		rt = cfg.Transport(proxyURL)
 	}
 	if rt == nil {
 		tr := defaultTransport()
-		if strings.TrimSpace(proxyURL) != "" {
-			u, err := url.Parse(proxyURL)
-			if err != nil {
-				return nil, fmt.Errorf("mihomo-pool: 代理地址无效 %q: %w", proxyURL, err)
-			}
-			switch u.Scheme {
-			case "http", "https", "socks5", "socks5h":
-			default:
-				return nil, fmt.Errorf("mihomo-pool: 不支持的代理协议 %q", u.Scheme)
-			}
+		if u != nil {
 			tr.Proxy = http.ProxyURL(u)
 		}
 		rt = tr
@@ -654,44 +801,51 @@ func defaultTransport() *http.Transport {
 	}
 }
 
-// Stats 返回执行器统计。
+// Stats 是执行器快照。除当前量外，计数均从创建执行器开始累计。
 type Stats struct {
-	Workers  int
-	Queue    int64
-	Inflight int64
+	Workers       int
+	QueueCapacity int
+	Queue         int64
+	Inflight      int64
+	PeakInflight  int64
+	Retries       int64 // 实际发出的代理重试，不含 direct
+	Completed     int64
+	QueueTime     time.Duration    // 累计等待 worker 的时间，含入队背压
+	Errors        map[string]int64 // 已完成任务的最终错误，每个任务至多计一次
 }
 
-// Stats 返回统计快照。
+var errorKinds = [...]string{"canceled", "timeout", "route", "request", "transport", "http", "closed"}
+
+func (e *Executor) record(r *Response) {
+	e.completed.Add(1)
+	if r.Err == nil {
+		if r.Status >= 400 {
+			e.failures[5].Add(1)
+		}
+		return
+	}
+	kind := 2
+	switch {
+	case errors.Is(r.Err, errExecutorClosed):
+		kind = 6
+	case errors.Is(r.Err, context.Canceled):
+		kind = 0
+	case errors.Is(r.Err, context.DeadlineExceeded):
+		kind = 1
+	case errors.Is(r.Err, errInvalidRequest):
+		kind = 3
+	case errors.Is(r.Err, errTransmission), errors.Is(r.Err, errBodyRead):
+		kind = 4
+	}
+	e.failures[kind].Add(1)
+}
+
 func (e *Executor) Stats() Stats {
-	return Stats{
-		Workers:  e.cfg.Load().Workers,
-		Queue:    int64(len(e.jobs)),
-		Inflight: e.inflight.Load(),
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	s := Stats{Workers: e.cfg.Load().Workers, QueueCapacity: cap(e.jobs), Queue: int64(len(e.jobs)), Inflight: e.inflight.Load(), PeakInflight: e.peak.Load(), Completed: e.completed.Load(), Retries: e.retries.Load(), QueueTime: time.Duration(e.queueNanos.Load()), Errors: make(map[string]int64, len(errorKinds))}
+	for i, k := range errorKinds {
+		s.Errors[k] = e.failures[i].Load()
 	}
-}
-
-// relaxedCandidates 返回重试轮可用的候选。
-//
-// 健康节点优先；若一个都没有，就把全部候选放进来（含刚被降权的节点），
-// 这样"只有一个节点、它刚失败"的场景仍有办法再试一次。
-func relaxedCandidates(candidates []*Node) []*Node {
-	healthy := make([]*Node, 0, len(candidates))
-	for _, n := range candidates {
-		if n != nil && n.Healthy() {
-			healthy = append(healthy, n)
-		}
-	}
-	if len(healthy) > 0 {
-		return healthy
-	}
-	out := make([]*Node, 0, len(candidates))
-	for _, n := range candidates {
-		if n != nil && n.Alive {
-			out = append(out, n)
-		}
-	}
-	if len(out) > 0 {
-		return out
-	}
-	return candidates
+	return s
 }

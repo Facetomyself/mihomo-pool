@@ -1,0 +1,24 @@
+[Unit]
+Description=Mihomo pool (loopback only)
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=exec
+UMask=0077
+ExecStart=%h/.local/bin/mihomo-pool start -dir %h/mihomo-pool-data/state -sub-file %h/.config/mihomo-pool/subscription.url -secret-file %h/.config/mihomo-pool/controller.key -ready-file %h/.local/share/mihomo-pool/run/ready.json -log-level silent
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+KillMode=control-group
+NoNewPrivileges=true
+LimitNOFILE=32768
+TasksMax=512
+MemoryHigh=512M
+MemoryMax=1G
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=default.target

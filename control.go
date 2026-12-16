@@ -24,7 +24,7 @@ import (
 //   PUT  /configs  {"path":...}      重载指定配置文件（Windows 下的重载手段）
 //   PATCH /configs {"mode":...}      改运行模式
 //   GET  /proxies                    全部节点与分组
-//   GET  /proxies/{name}/delay       单节点测速（内核内部发起，不出本机）
+//   GET  /proxies/{name}/delay       单节点测速（内核通过该节点发起外部请求）
 //   GET  /group/{name}/delay         整组测速
 //   PUT  /proxies/{group} {"name":..} 切换 selector 选中项
 //   GET  /providers/proxies          订阅 provider 列表
@@ -99,31 +99,41 @@ func (c *Control) Pinger(ctx context.Context) error {
 	return err
 }
 
+// DelayHistory 是内核中的一次测速记录；零延迟为失败，不是低延迟。
+type DelayHistory struct {
+	Time  time.Time `json:"time"`
+	Delay int64     `json:"delay"`
+}
+
+// ProxyState 对应 /proxies 中 extra 的单个目标，不能混用全局 alive 和 history。
+type ProxyState struct {
+	Alive   bool           `json:"alive"`
+	History []DelayHistory `json:"history"`
+}
+
 // ProxyItem 是 /proxies 里的一个条目。
 type ProxyItem struct {
-	Name         string   `json:"name"`
-	Type         string   `json:"type"`
-	Alive        bool     `json:"alive"`
-	Now          string   `json:"now"`
-	All          []string `json:"all"`
-	ProviderName string   `json:"provider-name"`
-	History      []struct {
-		Time  time.Time `json:"time"`
-		Delay int64     `json:"delay"`
-	} `json:"history"`
-	UDP bool `json:"udp"`
+	Name         string                `json:"name"`
+	Type         string                `json:"type"`
+	Alive        bool                  `json:"alive"`
+	Now          string                `json:"now"`
+	All          []string              `json:"all"`
+	ProviderName string                `json:"provider-name"`
+	History      []DelayHistory        `json:"history"`
+	Extra        map[string]ProxyState `json:"extra"`
+	UDP          bool                  `json:"udp"`
 }
 
 // builtinOutboundNames 是 mihomo 内置出站的名字。
 //
 // 它们会出现在 /proxies 里，但不是可用节点：没有远端服务器，也没有独立端口，
 // 派发给它们等于把请求交给规则引擎，出口不可控。
-const builtinOutboundNames = "DIRECT|REJECT|REJECT-DROP|PASS|PASS-RULE|COMPATIBLE|GLOBAL"
+var builtinOutboundNames = [...]string{"DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE", "GLOBAL"}
 
 // isBuiltinOutbound 判断名字是否为内置出站。
 func isBuiltinOutbound(name string) bool {
 	up := strings.ToUpper(strings.TrimSpace(name))
-	for _, b := range strings.Split(builtinOutboundNames, "|") {
+	for _, b := range builtinOutboundNames {
 		if up == b {
 			return true
 		}
@@ -157,12 +167,19 @@ func (p ProxyItem) IsGroup() bool {
 	return false
 }
 
-// Delay 返回最近一次测速的历史延迟（毫秒），没有历史返回 -1。
+// Delay 返回全局历史最后一条原始延迟，可能来自任意目标；没有历史返回 -1。
 func (p ProxyItem) Delay() int64 {
 	if len(p.History) == 0 {
 		return -1
 	}
 	return p.History[len(p.History)-1].Delay
+}
+
+// DelayForURL 仅返回精确目标最近一次成功且未过期的延迟，无有效结果为 -1。
+func (p ProxyItem) DelayForURL(testURL string) int64 {
+	n := Node{probeURL: probeTarget(testURL), DelayMS: -1, Alive: true}
+	n.mergeHistory(p)
+	return n.EffectiveDelayMS()
 }
 
 // Proxies 返回全部节点与分组。
@@ -196,20 +213,59 @@ func (c *Control) Nodes(ctx context.Context) ([]ProxyItem, error) {
 	return out, nil
 }
 
-// Delay 对单个节点发起测速，返回毫秒延迟。
-//
-// 测速由内核自己发起，出口就是该节点，不消耗本地连接数。
-func (c *Control) Delay(ctx context.Context, name, testURL string, timeout time.Duration) (int64, error) {
-	if strings.TrimSpace(testURL) == "" {
-		testURL = DefaultDelayTestURL
+func probeTarget(raw string) string {
+	if raw = strings.TrimSpace(raw); raw == "" {
+		return DefaultDelayTestURL
+	}
+	return raw
+}
+
+// 单节点的内核路由用有符号 16 位毫秒。给控制面预留返回时间，
+// 同时服从 APIRequestTimeout、客户端上限和调用方剩余预算。
+func (c *Control) delayQuery(ctx context.Context, target string, timeout time.Duration) (string, time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	target = probeTarget(target)
+	u, err := url.Parse(target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", 0, errors.New("mihomo-pool: 无效测速 URL")
+	}
+	if port := u.Port(); port != "" {
+		if v, e := strconv.ParseUint(port, 10, 16); e != nil || v == 0 {
+			return "", 0, errors.New("mihomo-pool: 无效测速端口")
+		}
 	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	q := url.Values{}
-	q.Set("url", testURL)
-	q.Set("timeout", strconv.FormatInt(timeout.Milliseconds(), 10))
-	path := "/proxies/" + url.PathEscape(name) + "/delay?" + q.Encode()
+	timeout = max(time.Millisecond, min(timeout, 32767*time.Millisecond))
+	budget := min(c.timeout, timeout+250*time.Millisecond)
+	if c.client.Timeout > 0 {
+		budget = min(budget, c.client.Timeout)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline))
+	}
+	kernel := min(timeout, budget-min(250*time.Millisecond, budget/10))
+	if kernel < time.Millisecond {
+		return "", 0, errors.New("mihomo-pool: 控制面测速预算不足")
+	}
+	q := url.Values{"url": {target}, "timeout": {strconv.FormatInt(kernel.Milliseconds(), 10)}}
+	return q.Encode(), budget, nil
+}
+
+// Delay 对单个节点发起测速，返回毫秒延迟。
+//
+// 测速由内核自己发起，出口就是该节点，不消耗本地连接数。
+func (c *Control) Delay(ctx context.Context, name, testURL string, timeout time.Duration) (int64, error) {
+	query, budget, err := c.delayQuery(ctx, testURL, timeout)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	path := "/proxies/" + url.PathEscape(name) + "/delay?" + query
 
 	var out struct {
 		Delay   int64  `json:"delay"`
@@ -218,7 +274,7 @@ func (c *Control) Delay(ctx context.Context, name, testURL string, timeout time.
 	if err := c.do(ctx, http.MethodGet, path, nil, &out, false); err != nil {
 		return 0, err
 	}
-	if out.Delay <= 0 {
+	if out.Delay <= 0 || out.Delay > 65535 {
 		if out.Message != "" {
 			return 0, fmt.Errorf("mihomo-pool: 节点 %s 测速失败: %s", name, out.Message)
 		}
@@ -229,16 +285,13 @@ func (c *Control) Delay(ctx context.Context, name, testURL string, timeout time.
 
 // GroupDelay 对整组发起测速，返回 节点名 → 延迟。
 func (c *Control) GroupDelay(ctx context.Context, group, testURL string, timeout time.Duration) (map[string]int64, error) {
-	if strings.TrimSpace(testURL) == "" {
-		testURL = DefaultDelayTestURL
+	query, budget, err := c.delayQuery(ctx, testURL, timeout)
+	if err != nil {
+		return nil, err
 	}
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	q := url.Values{}
-	q.Set("url", testURL)
-	q.Set("timeout", strconv.FormatInt(timeout.Milliseconds(), 10))
-	path := "/group/" + url.PathEscape(group) + "/delay?" + q.Encode()
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	path := "/group/" + url.PathEscape(group) + "/delay?" + query
 
 	var out map[string]int64
 	if err := c.do(ctx, http.MethodGet, path, nil, &out, false); err != nil {
@@ -387,16 +440,16 @@ func truncate(s string, n int) string {
 }
 
 func sortProxyItems(items []ProxyItem) {
-	// 稳定排序：按延迟升序，未测速的排最后
-	sort.SliceStable(items, func(i, j int) bool {
+	// 保留全局历史排序的兼容语义；不可用值排末尾，同分按名稳定输出。
+	sort.Slice(items, func(i, j int) bool {
 		a, b := items[i].Delay(), items[j].Delay()
-		if b < 0 {
-			return false
+		if (a > 0) != (b > 0) {
+			return a > 0
 		}
-		if a < 0 {
-			return true
+		if a > 0 && a != b {
+			return a < b
 		}
-		return a < b
+		return items[i].Name < items[j].Name
 	})
 }
 

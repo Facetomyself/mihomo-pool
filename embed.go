@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,18 @@ import (
 
 	"github.com/sirupsen/logrus"
 )
+
+// The upstream package ships a placeholder banner when built as a library.
+func init() {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range info.Deps {
+			if dep.Path == "github.com/metacubex/mihomo" && (dep.Replace == nil || KernelSyncBuild) && dep.Version != "" {
+				constant.Version = dep.Version
+				break
+			}
+		}
+	}
+}
 
 // 内嵌内核后端（-tags embedded）。
 //
@@ -143,6 +156,7 @@ func (b *embedBackend) Start(ctx context.Context, cfg []byte, cfgPath string) er
 	if err := b.applyConfig(cfg); err != nil {
 		b.mu.Lock()
 		b.lastExit = err.Error()
+		b.restoreLogs()
 		b.mu.Unlock()
 		return err
 	}
@@ -305,10 +319,7 @@ func (b *embedBackend) Stop(ctx context.Context) error {
 
 	b.mu.Lock()
 	b.running = false
-	if b.prevLogOut != nil {
-		logrus.SetOutput(b.prevLogOut)
-		b.prevLogOut = nil
-	}
+	b.restoreLogs()
 	b.mu.Unlock()
 	_, _ = fmt.Fprintf(b.logs, "embedded kernel stopped\n")
 	return nil
@@ -351,4 +362,17 @@ func (b *embedBackend) Reload(ctx context.Context, cfg []byte, cfgPath string) e
 	}
 	_, _ = b.logs.Write([]byte("embedded kernel reloaded\n"))
 	return nil
+}
+
+func (b *embedBackend) restoreLogs() {
+	b.logMu.Lock()
+	defer b.logMu.Unlock()
+	if b.logSub != nil {
+		log.UnSubscribe(*b.logSub)
+		b.logSub = nil
+	}
+	if b.prevLogOut != nil {
+		logrus.SetOutput(b.prevLogOut)
+		b.prevLogOut = nil
+	}
 }

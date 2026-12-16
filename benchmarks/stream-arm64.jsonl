@@ -1,0 +1,6 @@
+{"stage": "old", "count": 100000, "first_ms": 1205.35, "peak_kib": 188108, "req_s": 4591.76}
+{"stage": "new", "count": 100000, "first_ms": 156.15, "peak_kib": 67648, "req_s": 4490.77}
+{"stage": "new", "count": 100000, "first_ms": 116.21, "peak_kib": 66644, "req_s": 4476.79}
+{"stage": "old", "count": 100000, "first_ms": 1206.94, "peak_kib": 189676, "req_s": 4548.6}
+{"stage": "old", "count": 100000, "first_ms": 1209.77, "peak_kib": 188904, "req_s": 4567.63}
+{"stage": "new", "count": 100000, "first_ms": 110.76, "peak_kib": 66576, "req_s": 4455.19}

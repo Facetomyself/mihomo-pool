@@ -2,16 +2,20 @@ package mihomopool
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -24,9 +28,8 @@ import (
 //   2) 模块自己拉（FetchSubscription）：需要在起内核之前就知道节点名，
 //      才能给每个节点预分配独立端口。此时解析成 NodeSpec 写进配置。
 //
-// 支持格式：Clash/mihomo YAML（proxies / proxy-providers）、
-// 整包 base64 包裹的 YAML、以及 v2ray 分享链接（ss/vmess/trojan/hysteria2/tuic/...）。
-// 分享链接能转成 ConfigItem 的按类型落地，转不了的按协议计数跳过。
+// 支持 YAML 的 proxies / 内联 provider payload、逐行分享链接及它们的整包 Base64。
+// 这里只读取节点，绝不访问 YAML 中引用的 URL 或文件。
 
 // FetchOptions 控制订阅抓取。
 type FetchOptions struct {
@@ -42,14 +45,32 @@ type FetchOptions struct {
 	Parse ParseOptions
 }
 
+// ParseReport 只含固定枚举及计数，不包含任何来自订阅的文本。
+// Raw = Kept + Filtered + Duplicates + Unsupported；分享链接按展开后的节点计。
+type ParseReport struct {
+	Format      string `json:"format"` // yaml、links 或 unknown
+	Base64      bool   `json:"base64"`
+	Converter   string `json:"converter"` // embedded 或 lite，指构建版本
+	Raw         int    `json:"raw"`
+	Filtered    int    `json:"filtered"`    // 实际过滤的信息节点
+	Duplicates  int    `json:"duplicates"`  // 实际删除的重复节点
+	Unsupported int    `json:"unsupported"` // 不支持的或格式错误的条目
+	Kept        int    `json:"kept"`
+}
+
 // FetchSubscription 拉取订阅正文并按格式解析成节点列表。
 func FetchSubscription(ctx context.Context, rawURL string, fo FetchOptions) ([]NodeSpec, error) {
+	nodes, _, err := FetchSubscriptionWithReport(ctx, rawURL, fo)
+	return nodes, err
+}
+
+// FetchSubscriptionWithReport 按 fo.Parse 清洗，并提供可安全记录的统计。
+func FetchSubscriptionWithReport(ctx context.Context, rawURL string, fo FetchOptions) ([]NodeSpec, ParseReport, error) {
 	body, err := fetchSubBody(ctx, rawURL, fo)
 	if err != nil {
-		return nil, err
+		return nil, ParseReport{Format: "unknown", Converter: subscriptionConverter}, err
 	}
-	// 默认走清洗：真实机场普遍会塞信息节点和重复条目
-	return ParseSubscriptionWithOptions(body, fo.Parse)
+	return ParseSubscriptionWithReport(body, fo.Parse)
 }
 
 // fetchSubBody 拉订阅原文。
@@ -72,7 +93,7 @@ func fetchSubBody(ctx context.Context, rawURL string, fo FetchOptions) ([]byte, 
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("mihomo-pool: 构造订阅请求失败: %w", err)
+		return nil, errors.New("mihomo-pool: 构造订阅请求失败")
 	}
 	req.Header.Set("User-Agent", ua)
 	for k, v := range fo.Header {
@@ -82,17 +103,26 @@ func fetchSubBody(ctx context.Context, rawURL string, fo FetchOptions) ([]byte, 
 	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("mihomo-pool: 拉取订阅失败: %w", err)
+		return nil, subscriptionIOError(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return nil, fmt.Errorf("mihomo-pool: 订阅返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return nil, fmt.Errorf("mihomo-pool: 订阅返回 HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	// 限额正好读完时还需检查 EOF，不能返回可被误解为完整订阅的前缀。
+	r := &io.LimitedReader{R: resp.Body, N: maxBytes}
+	body, err := io.ReadAll(r)
 	if err != nil {
-		return nil, fmt.Errorf("mihomo-pool: 读订阅正文失败: %w", err)
+		return nil, subscriptionIOError(err)
+	}
+	if r.N == 0 {
+		var extra [1]byte
+		if _, err := io.ReadFull(resp.Body, extra[:]); err == nil {
+			return nil, errors.New("mihomo-pool: 订阅正文超过 MaxBytes 限制")
+		} else if err != io.EOF {
+			return nil, subscriptionIOError(err)
+		}
 	}
 	if len(body) == 0 {
 		return nil, errors.New("mihomo-pool: 订阅正文为空")
@@ -100,47 +130,26 @@ func fetchSubBody(ctx context.Context, rawURL string, fo FetchOptions) ([]byte, 
 	return body, nil
 }
 
-// ParseSubscription 把订阅正文解析成节点列表。
+// net/http 错误可能携带订阅地址；只透传可判别的标准上下文错误。
+func subscriptionIOError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return errors.New("mihomo-pool: 拉取订阅失败")
+}
+
+// ParseSubscription 保持兼容：保留信息节点和重复节点，但保证名字唯一。
 func ParseSubscription(body []byte) ([]NodeSpec, error) {
-	text := strings.TrimSpace(string(body))
-
-	// 1) 整包 base64 包裹的 YAML：机场常见
-	if decoded, ok := tryBase64Package(text); ok {
-		if nodes, err := parseClashYAML(decoded); err == nil && len(nodes) > 0 {
-			return nodes, nil
-		}
-		text = decoded
-	}
-
-	// 2) 直接是 YAML
-	if strings.Contains(text, "proxies:") || strings.Contains(text, "proxy-providers:") {
-		nodes, err := parseClashYAML(text)
-		if err != nil {
-			return nil, err
-		}
-		if len(nodes) > 0 {
-			return nodes, nil
-		}
-	}
-
-	// 3) 分享链接（一行一个）
-	if nodes := parseShareLinks(text); len(nodes) > 0 {
-		return nodes, nil
-	}
-
-	return nil, errors.New("mihomo-pool: 订阅既不包含 proxies/proxy-providers，也没有可解析的分享链接")
+	return ParseSubscriptionWithOptions(body, ParseOptions{KeepInfoNodes: true, KeepDuplicates: true})
 }
 
 // FetchSubscriptionWithParse 拉取订阅并按给定选项清洗。
 func FetchSubscriptionWithParse(ctx context.Context, rawURL string, fo FetchOptions, po ParseOptions) ([]NodeSpec, error) {
 	fo.Parse = po
-	nodes, err := FetchSubscription(ctx, rawURL, fo)
-	if err != nil {
-		return nil, err
-	}
-	// FetchSubscription 内部已按 fo.Parse 清洗；这里补一层幂等清洗，
-	// 防止调用方绕过 FetchOptions 直接改 Parse。
-	return CleanNodes(nodes, po), nil
+	return FetchSubscription(ctx, rawURL, fo)
 }
 
 // ParseOptions 控制订阅解析的清洗行为。
@@ -155,46 +164,124 @@ type ParseOptions struct {
 
 // ParseSubscriptionWithOptions 是 ParseSubscription 的可配置版本。
 func ParseSubscriptionWithOptions(body []byte, po ParseOptions) ([]NodeSpec, error) {
-	nodes, err := ParseSubscription(body)
-	if err != nil {
-		return nil, err
+	nodes, _, err := ParseSubscriptionWithReport(body, po)
+	return nodes, err
+}
+
+// ParseSubscriptionWithReport 离线解析并清洗订阅。统计不含 URL、节点名或原文。
+func ParseSubscriptionWithReport(body []byte, po ParseOptions) ([]NodeSpec, ParseReport, error) {
+	r := ParseReport{Format: "unknown", Converter: subscriptionConverter}
+	text := trimSubscription(string(body))
+	if decoded, ok := tryBase64Package(text); ok {
+		text, r.Base64 = trimSubscription(decoded), true
 	}
-	return CleanNodes(nodes, po), nil
+	if text == "" || !utf8.ValidString(text) {
+		return nil, r, errors.New("mihomo-pool: 订阅内容为空或编码错误")
+	}
+	var nodes []NodeSpec
+	if isLinkList(text) {
+		r.Format = "links"
+		nodes = parseShareLinks(text, &r)
+	} else {
+		r.Format = "yaml"
+		var err error
+		nodes, err = parseClashYAML(text, &r)
+		if err != nil {
+			return nil, r, err
+		}
+	}
+	r.Raw = len(nodes) + r.Unsupported
+	nodes = cleanNodes(nodes, po, &r)
+	r.Kept = len(nodes)
+	if r.Kept == 0 {
+		return nil, r, errors.New("mihomo-pool: 订阅中没有可用的节点")
+	}
+	return nodes, r, nil
+}
+
+func trimSubscription(s string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "\ufeff"))
+}
+
+// 只接受行首的 scheme；配置中的 url: https://... 不是分享链接。
+func isLinkList(text string) bool {
+	for text != "" {
+		line, tail, _ := strings.Cut(text, "\n")
+		text = tail
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		scheme, _, ok := strings.Cut(line, "://")
+		if ok && scheme != "" && !strings.ContainsAny(scheme, " \t:{}[]\"'") {
+			return true
+		}
+		if strings.Contains(line, ":") || strings.HasPrefix(line, "{") || strings.HasPrefix(line, "---") {
+			return false
+		}
+	}
+	return false
 }
 
 // CleanNodes 按选项清洗节点列表。
 //
 // 返回的节点顺序稳定（保留首次出现的位置），并保证名字唯一。
 func CleanNodes(nodes []NodeSpec, po ParseOptions) []NodeSpec {
+	return cleanNodes(nodes, po, &ParseReport{})
+}
+
+func cleanNodes(nodes []NodeSpec, po ParseOptions, r *ParseReport) []NodeSpec {
 	if len(nodes) == 0 {
 		return nodes
 	}
-	seenName := make(map[string]int, len(nodes))
-	seenFP := make(map[string]string, len(nodes))
+	names := make(map[string]int, len(nodes))
+	seen := make(map[string]bool, len(nodes))
 	out := make([]NodeSpec, 0, len(nodes))
-
 	for _, n := range nodes {
+		n.Name = strings.TrimSpace(n.Name)
 		if !po.KeepInfoNodes && InfoNodeName(n.Name) {
+			r.Filtered++
 			continue
 		}
-		fp := connFingerprint(n.Raw)
-		if fp != "" && !po.KeepDuplicates {
-			if prev, dup := seenFP[fp]; dup {
-				_ = prev // 保留先出现的那个
-				continue
+		if !po.KeepDuplicates {
+			// 手工创建的 NodeSpec 可能只在外层提供地址；按渲染后的有效配置去重。
+			raw := n.Raw
+			if (n.Type != "" && raw["type"] != n.Type) || (n.Server != "" && raw["server"] == nil) || (n.Port > 0 && raw["port"] == nil) {
+				raw = cloneRaw(raw)
+				if n.Type != "" {
+					raw["type"] = n.Type
+				}
+				if n.Server != "" && raw["server"] == nil {
+					raw["server"] = n.Server
+				}
+				if n.Port > 0 && raw["port"] == nil {
+					raw["port"] = n.Port
+				}
 			}
-			seenFP[fp] = n.Name
+			if fp := connFingerprint(raw); fp != "" {
+				if seen[fp] {
+					r.Duplicates++
+					continue
+				}
+				seen[fp] = true
+			}
 		}
-		if cnt, dup := seenName[n.Name]; dup {
-			seenName[n.Name] = cnt + 1
-			n.Name = fmt.Sprintf("%s-%d", n.Name, cnt+1)
-			// 改名后要同步进 Raw，否则配置里仍是旧名
-			if n.Raw != nil {
-				n.Raw = cloneRaw(n.Raw)
-				n.Raw["name"] = n.Name
+		// 生成的名字也要登记，以免 x、x-2、x 或 x、x、x-2 二次冲突。
+		base := n.Name
+		if i := names[base]; i > 0 {
+			for {
+				i++
+				n.Name = base + "-" + strconv.Itoa(i)
+				if names[n.Name] == 0 {
+					break
+				}
 			}
-		} else {
-			seenName[n.Name] = 1
+			names[base] = i
+		}
+		names[n.Name] = 1
+		if n.Raw != nil && n.Raw["name"] != n.Name {
+			n.Raw = cloneRaw(n.Raw)
+			n.Raw["name"] = n.Name
 		}
 		out = append(out, n)
 	}
@@ -212,7 +299,7 @@ func cloneRaw(in map[string]any) map[string]any {
 
 // tryBase64Package 尝试把整包解成文本。
 func tryBase64Package(text string) (string, bool) {
-	if strings.Contains(text, "proxies:") || strings.Contains(text, "://") {
+	if strings.Contains(text, ":") {
 		return "", false
 	}
 	clean := strings.Map(func(r rune) rune {
@@ -222,7 +309,7 @@ func tryBase64Package(text string) (string, bool) {
 		}
 		return r
 	}, text)
-	if len(clean) < 32 {
+	if len(clean) == 0 {
 		return "", false
 	}
 	dec, err := decodeBase64Flexible(clean)
@@ -230,7 +317,7 @@ func tryBase64Package(text string) (string, bool) {
 		return "", false
 	}
 	s := string(dec)
-	if strings.Contains(s, "proxies:") || strings.Contains(s, "://") {
+	if strings.Contains(s, ":") && utf8.Valid(dec) {
 		return s, true
 	}
 	return "", false
@@ -253,57 +340,126 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return nil, lastErr
 }
 
-// clashDoc 是订阅 YAML 的顶层结构（只取需要的字段）。
+// 保留嵌套字段，且单个非映射条目不会导致整批丢失。
 type clashDoc struct {
-	Proxies []map[string]any `yaml:"proxies"`
+	Proxies   []any `yaml:"proxies"`
+	Providers map[string]struct {
+		Type    string `yaml:"type"`
+		Payload []any  `yaml:"payload"`
+	} `yaml:"proxy-providers"`
 }
 
-// parseClashYAML 解析 Clash/mihomo YAML 的 proxies 段。
-func parseClashYAML(text string) ([]NodeSpec, error) {
+func parseClashYAML(text string, r *ParseReport) ([]NodeSpec, error) {
+	decoder := yaml.NewDecoder(strings.NewReader(text))
+	var root, trailing yaml.Node
+	// Unmarshal 默认忽略第二个文档；禁止静默使用前缀。
+	if decoder.Decode(&root) != nil || decoder.Decode(&trailing) != io.EOF {
+		return nil, errors.New("mihomo-pool: 订阅 YAML 无效或含多个文档")
+	}
+	preserveStringFields(&root)
 	var doc clashDoc
-	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
-		return nil, fmt.Errorf("mihomo-pool: 解析订阅 YAML 失败: %w", err)
+	if root.Decode(&doc) != nil {
+		return nil, errors.New("mihomo-pool: 订阅 YAML 结构错误")
+	}
+	var keys []string
+	for key, provider := range doc.Providers {
+		if provider.Type == "inline" {
+			keys = append(keys, key)
+		} else {
+			r.Unsupported++
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		doc.Proxies = append(doc.Proxies, doc.Providers[key].Payload...)
 	}
 	out := make([]NodeSpec, 0, len(doc.Proxies))
-	seen := map[string]int{}
-	for _, p := range doc.Proxies {
-		name, _ := p["name"].(string)
-		typ, _ := p["type"].(string)
-		if strings.TrimSpace(name) == "" || strings.TrimSpace(typ) == "" {
-			continue
-		}
-		// 节点名去重：重名会覆盖 listener 端口映射
-		if n, dup := seen[name]; dup {
-			seen[name] = n + 1
-			name = name + "-" + strconv.Itoa(n+1)
+	for _, item := range doc.Proxies {
+		p, _ := item.(map[string]any)
+		if n, ok := subscriptionNode(p, false); ok {
+			out = append(out, n)
 		} else {
-			seen[name] = 1
+			r.Unsupported++
 		}
-		ns := NodeSpec{Name: name, Type: typ, Raw: p}
-		if s, ok := p["server"].(string); ok {
-			ns.Server = s
-		}
-		switch v := p["port"].(type) {
-		case int:
-			ns.Port = v
-		case int64:
-			ns.Port = int(v)
-		case float64:
-			ns.Port = int(v)
-		case string:
-			if iv, err := strconv.Atoi(v); err == nil {
-				ns.Port = iv
-			}
-		}
-		if g, ok := p["group"].(string); ok {
-			ns.Group = g
-		}
-		if len(ns.Raw) == 0 {
-			ns.Raw = map[string]any{"name": name, "type": typ}
-		}
-		out = append(out, ns)
 	}
 	return out, nil
+}
+
+// YAML 的隐式数值、布尔值或日期推断可能改变 0012 这样的标识符。
+// 只改标量的标签，不展开别名，避免改变嵌套序列和映射结构。
+func preserveStringFields(n *yaml.Node) {
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i < len(n.Content); i += 2 {
+			v := n.Content[i+1]
+			if v.Kind != yaml.ScalarNode || v.Tag == "!!null" || v.Style&yaml.TaggedStyle != 0 {
+				continue
+			}
+			switch n.Content[i].Value {
+			case "name", "server", "uuid", "password", "username", "token", "auth", "auth-str", "short-id", "private-key", "public-key", "obfs-password", "psk":
+				v.Tag = "!!str"
+			}
+		}
+	}
+	for _, child := range n.Content {
+		preserveStringFields(child)
+	}
+}
+
+// 只转换出站配置，不创建适配器或触发任何拨号。部分协议允许用范围或 peers 替代 host:port。
+func subscriptionNode(p map[string]any, share bool) (NodeSpec, bool) {
+	name, _ := p["name"].(string)
+	typ, _ := p["type"].(string)
+	host, _ := p["server"].(string)
+	group, _ := p["group"].(string)
+	name = strings.TrimSpace(name)
+	typ = strings.ToLower(strings.TrimSpace(typ))
+	host = strings.TrimSpace(host)
+	port := toInt(p["port"])
+	validEndpoint := host != "" && port > 0 && port <= 65535
+	switch typ {
+	case "ss", "ssr", "socks5", "http", "vmess", "vless", "snell", "trojan", "tuic", "shadowquic", "gost-relay", "ssh", "anytls", "sudoku", "masque", "trusttunnel":
+		if !validEndpoint {
+			return NodeSpec{}, false
+		}
+	case "hysteria", "hysteria2":
+		ports, _ := p["ports"].(string)
+		if !validEndpoint && (host == "" || strings.TrimSpace(ports) == "" || p["port"] != nil) {
+			return NodeSpec{}, false
+		}
+	case "mieru":
+		if !validEndpoint && (host == "" || p["port-range"] == nil) {
+			return NodeSpec{}, false
+		}
+	case "wireguard", "openvpn", "tailscale", "zerotier", "easytier":
+		// 这些类型可从独立配置或 peers 读取连接地址。
+	default:
+		return NodeSpec{}, false
+	}
+	if typ == "vmess" || typ == "vless" {
+		if id, _ := p["uuid"].(string); strings.TrimSpace(id) == "" {
+			return NodeSpec{}, false
+		}
+	}
+	if share {
+		name = nameOf(name, typ, host, port)
+		switch typ {
+		case "trojan", "ss", "ssr", "anytls":
+			if pw, _ := p["password"].(string); pw == "" {
+				return NodeSpec{}, false
+			}
+		case "tuic":
+			id, _ := p["uuid"].(string)
+			token, _ := p["token"].(string)
+			if id == "" && token == "" {
+				return NodeSpec{}, false
+			}
+		}
+	}
+	if name == "" {
+		return NodeSpec{}, false
+	}
+	p["name"], p["type"] = name, typ
+	return NodeSpec{Name: name, Type: typ, Server: host, Port: port, Raw: p, Group: group}, true
 }
 
 // InfoNodeName 判断节点名是否是机场投放的信息节点。
@@ -336,148 +492,196 @@ func InfoNodeName(name string) bool {
 	return false
 }
 
-// connFingerprint 生成节点的连接指纹，用于识别同一出口的重复条目。
-//
-// 指纹只取决定"连到哪台机器、用什么身份"的字段，不含 name。
-// 两个节点指纹相同 = 出口完全一样，保留一个即可。
+// 对完整配置做稳定编码。仅排除展示名、业务分组，绝不折叠身份或路径大小写。
+// 无法安全编码的配置宁可保留，也不能判为重复。
 func connFingerprint(p map[string]any) string {
-	var sb strings.Builder
-	for _, k := range []string{
-		"type", "server", "port", "uuid", "password",
-		"cipher", "network", "servername", "sni", "flow",
-	} {
-		v, ok := p[k]
-		if !ok {
-			continue
-		}
-		sb.WriteString(k)
-		sb.WriteByte('=')
-		sb.WriteString(strings.ToLower(strings.TrimSpace(fmt.Sprint(v))))
-		sb.WriteByte('&')
+	if len(p) == 0 {
+		return ""
 	}
-	return sb.String()
+	normalized := cloneRaw(p)
+	delete(normalized, "name")
+	delete(normalized, "group")
+	if len(normalized) == 0 {
+		return ""
+	}
+	if host, ok := p["server"].(string); ok && !strings.Contains(host, "%") {
+		normalized["server"] = strings.ToLower(strings.TrimSpace(host))
+	}
+	if port := toInt(p["port"]); port > 0 && port <= 65535 {
+		normalized["port"] = port
+	}
+	b, err := json.Marshal(normalized) // encoding/json 递归排序字符串键
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return string(sum[:])
 }
 
-// parseShareLinks 解析一行一个的分享链接。
-func parseShareLinks(text string) []NodeSpec {
-	var out []NodeSpec
-	seen := map[string]int{}
-	for _, line := range strings.Split(text, "\n") {
+func parseShareLinks(text string, r *ParseReport) []NodeSpec {
+	var nodes []NodeSpec
+	for text != "" {
+		line, tail, _ := strings.Cut(text, "\n")
+		text = tail
 		line = strings.TrimSpace(line)
-		if line == "" || !strings.Contains(line, "://") {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		spec, ok := parseShareLink(line)
-		if !ok {
+		scheme, body, ok := strings.Cut(line, "://")
+		if !ok || body == "" {
+			r.Unsupported++
 			continue
 		}
-		if n, dup := seen[spec.Name]; dup {
-			seen[spec.Name] = n + 1
-			spec.Name = spec.Name + "-" + strconv.Itoa(n+1)
-		} else {
-			seen[spec.Name] = 1
+		scheme = strings.ToLower(scheme)
+		// Query() 会忽略错误并返回不完整的字段集。不得把损坏的编码当成无参数节点。
+		beforeFragment, _, _ := strings.Cut(body, "#")
+		if _, q, ok := strings.Cut(beforeFragment, "?"); ok {
+			if _, err := url.ParseQuery(q); err != nil {
+				r.Unsupported++
+				continue
+			}
 		}
-		out = append(out, spec)
-	}
-	return out
-}
-
-// parseShareLink 把一条分享链接转成 NodeSpec。
-func parseShareLink(link string) (NodeSpec, bool) {
-	switch {
-	case strings.HasPrefix(link, "ss://"):
-		return parseSS(link)
-	case strings.HasPrefix(link, "vmess://"):
-		return parseVMess(link)
-	case strings.HasPrefix(link, "trojan://"):
-		return parseTrojan(link)
-	case strings.HasPrefix(link, "hysteria2://"), strings.HasPrefix(link, "hy2://"):
-		return parseHysteria2(link)
-	case strings.HasPrefix(link, "tuic://"):
-		return parseTUIC(link)
-	case strings.HasPrefix(link, "socks5://"), strings.HasPrefix(link, "http://"), strings.HasPrefix(link, "https://"):
-		return parsePlainProxy(link)
-	}
-	return NodeSpec{}, false
-}
-
-// parseSS 解析 ss:// 链接，同时支持 SIP002 与旧式 base64(method:pass@host:port)。
-func parseSS(link string) (NodeSpec, bool) {
-	rest := strings.TrimPrefix(link, "ss://")
-	// 去掉片段（#名称）
-	name := ""
-	if i := strings.LastIndex(rest, "#"); i >= 0 {
-		name, _ = url.PathUnescape(rest[i+1:])
-		rest = rest[:i]
-	}
-	// SIP002: base64(method:pass)@host:port?plugin=...
-	if at := strings.LastIndex(rest, "@"); at >= 0 && strings.Contains(rest[at+1:], ":") {
-		userinfo := rest[:at]
-		hostport := rest[at+1:]
-		hostport = strings.SplitN(hostport, "/", 2)[0]
-		query := ""
-		if q := strings.Index(hostport, "?"); q >= 0 {
-			query = hostport[q+1:]
-			hostport = hostport[:q]
+		rows := convertShare(scheme, scheme+"://"+body)
+		if len(rows) == 0 {
+			r.Unsupported++
+			continue
 		}
-		cred, err := decodeBase64Flexible(userinfo)
-		if err != nil {
-			// SIP002 也允许不编码的 ss://method:password@host:port 写法，
-			// userinfo 里可能有 percent 编码的字符。
-			if un, uerr := url.PathUnescape(userinfo); uerr == nil && strings.Contains(un, ":") {
-				cred = []byte(un)
+		for _, raw := range rows {
+			if n, ok := subscriptionNode(raw, true); ok {
+				nodes = append(nodes, n)
 			} else {
-				return NodeSpec{}, false
+				r.Unsupported++
 			}
 		}
-		parts := strings.SplitN(string(cred), ":", 2)
-		if len(parts) != 2 {
-			return NodeSpec{}, false
-		}
-		host, port, ok := splitHostPort(hostport)
-		if !ok {
-			return NodeSpec{}, false
-		}
-		raw := map[string]any{
-			"name": nameOf(name, "ss", host, port),
-			"type": "ss", "server": host, "port": port,
-			"cipher": parts[0], "password": parts[1],
-		}
-		if query != "" {
-			if v, err := url.ParseQuery(query); err == nil {
-				if plug := v.Get("plugin"); plug != "" {
-					raw["plugin"] = plug
-					if opts := v.Get("plugin-opts"); opts != "" {
-						raw["plugin-opts"] = opts
-					}
-				}
-			}
-		}
-		return NodeSpec{Name: raw["name"].(string), Type: "ss", Server: host, Port: port, Raw: raw}, true
 	}
-	// 旧式：整段 base64
-	dec, err := decodeBase64Flexible(rest)
+	return nodes
+}
+
+// parseShareLink 是 lite 转换入口，也是原生转换不兼容的旧编码的兜底。
+func parseShareLink(scheme, link string) []map[string]any {
+	var node NodeSpec
+	var ok bool
+	switch scheme {
+	case "ss":
+		node, ok = parseSS(link)
+	case "vmess":
+		node, ok = parseVMess(link)
+	case "socks", "socks5", "socks5h", "http", "https":
+		node, ok = parsePlainProxy(link)
+	}
+	if !ok {
+		return nil
+	}
+	return []map[string]any{node.Raw}
+}
+
+// v1.19.34 的原生转换会在 V 系 URL 缺少地址或 ed 无效时把整行写入日志。
+// 在进入转换器前完成这些校验，不修改进程级日志设置。
+func validatedVURL(link string) (*url.URL, bool) {
+	u, err := url.Parse(link)
+	if err != nil || u.User.Username() == "" {
+		return nil, false
+	}
+	if _, _, ok := splitHostPort(u.Host); !ok {
+		return nil, false
+	}
+	q := u.Query()
+	switch strings.ToLower(q.Get("type")) {
+	case "", "tcp", "http", "h2", "grpc":
+	case "xhttp":
+		if extra := q.Get("extra"); extra != "" {
+			var fields map[string]any
+			if json.Unmarshal([]byte(extra), &fields) != nil || fields == nil {
+				return nil, false
+			}
+		}
+	case "ws", "httpupgrade":
+		if ed := q.Get("ed"); ed != "" {
+			if n, err := strconv.Atoi(ed); err != nil || n < 0 {
+				return nil, false
+			}
+		}
+	default:
+		return nil, false
+	}
+	return u, true
+}
+
+// SIP002、明文 userinfo、旧式整段 Base64 均可用，先分离查询串避免丢失 /?plugin。
+func parseSS(link string) (NodeSpec, bool) {
+	rest, fragment, _ := strings.Cut(strings.TrimPrefix(link, "ss://"), "#")
+	name, err := url.PathUnescape(fragment)
 	if err != nil {
 		return NodeSpec{}, false
 	}
-	s := string(dec)
-	at := strings.LastIndex(s, "@")
-	if at < 0 {
+	rest, query, _ := strings.Cut(rest, "?")
+	var cred, addr string
+	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
+		addr = rest[i+1:]
+		cred, err = url.PathUnescape(rest[:i])
+		if err != nil {
+			return NodeSpec{}, false
+		}
+		if !strings.Contains(cred, ":") {
+			decoded, err := decodeBase64Flexible(cred)
+			if err != nil {
+				return NodeSpec{}, false
+			}
+			cred = string(decoded)
+		}
+	} else {
+		decoded, err := decodeBase64Flexible(rest)
+		if err != nil {
+			return NodeSpec{}, false
+		}
+		value := string(decoded)
+		i := strings.LastIndexByte(value, '@')
+		if i < 0 {
+			return NodeSpec{}, false
+		}
+		cred, addr = value[:i], value[i+1:]
+	}
+	host, port, ok := splitHostPort(addr)
+	cipher, pw, found := strings.Cut(cred, ":")
+	if !ok || !found || cipher == "" || !utf8.ValidString(cred) {
 		return NodeSpec{}, false
 	}
-	cred := strings.SplitN(s[:at], ":", 2)
-	if len(cred) != 2 {
+	raw := map[string]any{"name": nameOf(name, "ss", host, port), "type": "ss", "server": host, "port": port, "cipher": cipher, "password": pw, "udp": true}
+	q, err := url.ParseQuery(query)
+	if err != nil {
 		return NodeSpec{}, false
 	}
-	host, port, ok := splitHostPort(s[at+1:])
-	if !ok {
-		return NodeSpec{}, false
+	if q.Get("uot") == "1" || q.Get("udp-over-tcp") == "true" {
+		raw["udp-over-tcp"] = true
 	}
-	raw := map[string]any{
-		"name": nameOf(name, "ss", host, port), "type": "ss",
-		"server": host, "port": port, "cipher": cred[0], "password": cred[1],
+	if plugin := q.Get("plugin"); plugin != "" {
+		id, params, _ := strings.Cut(plugin, ";")
+		if params == "" {
+			params = q.Get("plugin-opts")
+		}
+		opts := map[string]any{}
+		for _, item := range strings.Split(params, ";") {
+			key, val, hasValue := strings.Cut(item, "=")
+			if key == "" {
+				continue
+			}
+			if key == "obfs" {
+				key = "mode"
+			} else if key == "obfs-host" {
+				key = "host"
+			}
+			if !hasValue {
+				opts[key] = true
+			} else {
+				opts[key] = val
+			}
+		}
+		if id == "obfs-local" || id == "simple-obfs" {
+			id = "obfs"
+		}
+		raw["plugin"], raw["plugin-opts"] = id, opts
 	}
-	return NodeSpec{Name: raw["name"].(string), Type: "ss", Server: host, Port: port, Raw: raw}, true
+	return NodeSpec{Raw: raw}, true
 }
 
 // parseVMess 解析 vmess://（标准 base64 JSON）。
@@ -491,7 +695,7 @@ func parseVMess(link string) (NodeSpec, bool) {
 		return NodeSpec{}, false
 	}
 	var v struct {
-		V    string `json:"v"`
+		Scy  string `json:"scy"`
 		PS   string `json:"ps"`
 		Add  string `json:"add"`
 		Port any    `json:"port"`
@@ -517,6 +721,11 @@ func parseVMess(link string) (NodeSpec, bool) {
 		"name": name, "type": "vmess", "server": v.Add, "port": port,
 		"uuid": v.ID, "alterId": toInt(v.Aid), "cipher": "auto",
 	}
+	if v.Scy != "" {
+		raw["cipher"] = v.Scy
+	}
+	raw["udp"] = true
+	v.Net = strings.ToLower(v.Net)
 	if v.Net != "" {
 		raw["network"] = v.Net
 	}
@@ -529,8 +738,12 @@ func parseVMess(link string) (NodeSpec, bool) {
 			raw["alpn"] = splitCSV(v.Alpn)
 		}
 	}
-	if v.Net == "ws" {
-		ws := map[string]any{}
+	if v.Net == "ws" || v.Net == "httpupgrade" {
+		ws := map[string]any{"path": "/"}
+		if v.Net == "httpupgrade" {
+			raw["network"] = "ws"
+			ws["v2ray-http-upgrade"] = true
+		}
 		if v.Path != "" {
 			ws["path"] = v.Path
 		}
@@ -541,123 +754,24 @@ func parseVMess(link string) (NodeSpec, bool) {
 			raw["ws-opts"] = ws
 		}
 	}
-	if v.Net == "grpc" && v.Path != "" {
+	if v.Type == "http" {
+		raw["network"] = "http"
+		headers := map[string]any{}
+		if v.Host != "" {
+			headers["Host"] = []string{v.Host}
+		}
+		raw["http-opts"] = map[string]any{"path": []string{firstNonEmpty(v.Path, "/")}, "headers": headers}
+	} else if v.Net == "h2" || v.Net == "http" {
+		raw["network"] = "h2"
+		opts := map[string]any{"path": firstNonEmpty(v.Path, "/")}
+		if v.Host != "" {
+			opts["host"] = []string{v.Host}
+		}
+		raw["h2-opts"] = opts
+	} else if v.Net == "grpc" && v.Path != "" {
 		raw["grpc-opts"] = map[string]any{"grpc-service-name": v.Path}
 	}
 	return NodeSpec{Name: name, Type: "vmess", Server: v.Add, Port: port, Raw: raw}, true
-}
-
-// parseTrojan 解析 trojan://password@host:port?params#name。
-func parseTrojan(link string) (NodeSpec, bool) {
-	u, err := url.Parse(link)
-	if err != nil || u.Host == "" {
-		return NodeSpec{}, false
-	}
-	pass := u.User.Username()
-	if pass == "" {
-		return NodeSpec{}, false
-	}
-	host, port, ok := splitHostPort(u.Host)
-	if !ok {
-		return NodeSpec{}, false
-	}
-	name := nameOf(u.Fragment, "trojan", host, port)
-	raw := map[string]any{
-		"name": name, "type": "trojan", "server": host, "port": port, "password": pass,
-	}
-	q := u.Query()
-	if q.Get("sni") != "" {
-		raw["sni"] = q.Get("sni")
-	} else if q.Get("peer") != "" {
-		raw["sni"] = q.Get("peer")
-	}
-	if q.Get("allowInsecure") == "1" || q.Get("allowInsecure") == "true" {
-		raw["skip-cert-verify"] = true
-	}
-	if q.Get("type") == "ws" {
-		ws := map[string]any{}
-		if p := q.Get("path"); p != "" {
-			ws["path"] = p
-		}
-		if h := firstNonEmpty(q.Get("host"), q.Get("sni")); h != "" {
-			ws["headers"] = map[string]any{"Host": h}
-		}
-		if len(ws) > 0 {
-			raw["network"] = "ws"
-			raw["ws-opts"] = ws
-		}
-	}
-	if q.Get("type") == "grpc" {
-		raw["network"] = "grpc"
-		if sn := q.Get("serviceName"); sn != "" {
-			raw["grpc-opts"] = map[string]any{"grpc-service-name": sn}
-		}
-	}
-	return NodeSpec{Name: name, Type: "trojan", Server: host, Port: port, Raw: raw}, true
-}
-
-// parseHysteria2 解析 hysteria2:// / hy2://。
-func parseHysteria2(link string) (NodeSpec, bool) {
-	link = strings.Replace(link, "hy2://", "hysteria2://", 1)
-	u, err := url.Parse(link)
-	if err != nil || u.Host == "" {
-		return NodeSpec{}, false
-	}
-	host, port, ok := splitHostPort(u.Host)
-	if !ok {
-		return NodeSpec{}, false
-	}
-	name := nameOf(u.Fragment, "hy2", host, port)
-	raw := map[string]any{
-		"name": name, "type": "hysteria2", "server": host, "port": port,
-	}
-	if pass := u.User.Username(); pass != "" {
-		raw["password"] = pass
-	}
-	q := u.Query()
-	if q.Get("sni") != "" {
-		raw["sni"] = q.Get("sni")
-	}
-	if q.Get("insecure") == "1" || q.Get("insecure") == "true" {
-		raw["skip-cert-verify"] = true
-	}
-	if q.Get("obfs") != "" {
-		raw["obfs"] = q.Get("obfs")
-		if q.Get("obfs-password") != "" {
-			raw["obfs-password"] = q.Get("obfs-password")
-		}
-	}
-	return NodeSpec{Name: name, Type: "hysteria2", Server: host, Port: port, Raw: raw}, true
-}
-
-// parseTUIC 解析 tuic://uuid:password@host:port。
-func parseTUIC(link string) (NodeSpec, bool) {
-	u, err := url.Parse(link)
-	if err != nil || u.Host == "" {
-		return NodeSpec{}, false
-	}
-	host, port, ok := splitHostPort(u.Host)
-	if !ok {
-		return NodeSpec{}, false
-	}
-	name := nameOf(u.Fragment, "tuic", host, port)
-	raw := map[string]any{
-		"name": name, "type": "tuic", "server": host, "port": port,
-	}
-	if uuid := u.User.Username(); uuid != "" {
-		raw["uuid"] = uuid
-	}
-	if pass, ok := u.User.Password(); ok {
-		raw["password"] = pass
-	}
-	q := u.Query()
-	if q.Get("sni") != "" {
-		raw["sni"] = q.Get("sni")
-	}
-	if q.Get("congestion_control") != "" {
-		raw["congestion-controller"] = q.Get("congestion_control")
-	}
-	return NodeSpec{Name: name, Type: "tuic", Server: host, Port: port, Raw: raw}, true
 }
 
 // parsePlainProxy 解析裸 http/socks5 代理链接。
@@ -671,22 +785,29 @@ func parsePlainProxy(link string) (NodeSpec, bool) {
 		return NodeSpec{}, false
 	}
 	typ := "http"
-	if strings.HasPrefix(link, "socks5://") {
+	if strings.HasPrefix(u.Scheme, "socks") {
 		typ = "socks5"
 	}
 	name := nameOf(u.Fragment, typ, host, port)
 	raw := map[string]any{
 		"name": name, "type": typ, "server": host, "port": port,
 	}
+	if u.Scheme == "https" {
+		raw["tls"] = true
+	}
 	if u.User != nil {
-		if user := u.User.Username(); user != "" {
-			raw["username"] = user
+		user := u.User.Username()
+		pass, hasPass := u.User.Password()
+		if !hasPass {
+			if dec, err := decodeBase64Flexible(user); err == nil && utf8.Valid(dec) {
+				if a, b, ok := strings.Cut(string(dec), ":"); ok {
+					user, pass, hasPass = a, b, true
+				}
+			}
 		}
-		if pass, ok := u.User.Password(); ok {
+		raw["username"] = user
+		if hasPass {
 			raw["password"] = pass
-		}
-		if typ == "http" || typ == "socks5" {
-			raw["tls"] = false
 		}
 	}
 	return NodeSpec{Name: name, Type: typ, Server: host, Port: port, Raw: raw}, true
@@ -705,31 +826,15 @@ func splitHostPort(hostport string) (string, int, bool) {
 	if hostport == "" {
 		return "", 0, false
 	}
-	host, portStr, err := splitHostPortStrict(hostport)
+	host, portStr, err := net.SplitHostPort(hostport)
 	if err != nil {
 		return "", 0, false
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || port <= 0 || port > 65535 {
+	if err != nil || host == "" || port <= 0 || port > 65535 {
 		return "", 0, false
 	}
 	return host, port, true
-}
-
-// splitHostPortStrict 兼容 IPv6 字面量与普通 host:port。
-func splitHostPortStrict(hostport string) (string, string, error) {
-	if strings.HasPrefix(hostport, "[") {
-		i := strings.LastIndex(hostport, "]:")
-		if i < 0 {
-			return "", "", errors.New("缺少端口")
-		}
-		return hostport[1:i], hostport[i+2:], nil
-	}
-	i := strings.LastIndex(hostport, ":")
-	if i < 0 {
-		return "", "", errors.New("缺少端口")
-	}
-	return hostport[:i], hostport[i+1:], nil
 }
 
 func toInt(v any) int {
@@ -739,7 +844,9 @@ func toInt(v any) int {
 	case int64:
 		return int(x)
 	case float64:
-		return int(x)
+		if x == float64(int(x)) {
+			return int(x)
+		}
 	case string:
 		if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
 			return n

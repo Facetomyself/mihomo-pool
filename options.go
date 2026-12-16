@@ -34,6 +34,13 @@ const (
 
 // Options 是模块的全部可调项。零值配合 DefaultOptions 使用。
 type Options struct {
+	// ReadyFile is published by Start and verified by Attach. Never guess port order.
+	ReadyFile string
+	// SecretFile reads the controller credential without exposing it in argv.
+	SecretFile string
+	portPlan   map[string]int
+	marker     string
+
 	// Binary 是 mihomo 可执行文件的绝对路径。为空时按搜索链查找。
 	Binary string
 
@@ -195,6 +202,26 @@ func (o *Options) normalize() error {
 		return fmt.Errorf("mihomo-pool: 解析 WorkDir 失败: %w", err)
 	}
 	o.WorkDir = abs
+	if o.SecretFile != "" {
+		if o.Secret != "" {
+			return fmt.Errorf("specify only one controller credential source")
+		}
+		value, err := ReadPrivateValue(o.SecretFile)
+		if err != nil {
+			return err
+		}
+		o.Secret = value
+		o.SecretFile = ""
+	}
+	if o.ReadyFile != "" {
+		o.ReadyFile, err = filepath.Abs(o.ReadyFile)
+		if err != nil {
+			return err
+		}
+		if o.ReadyFile == filepath.Join(abs, o.ConfigFile) {
+			return fmt.Errorf("ready file must differ from kernel config")
+		}
+	}
 	return nil
 }
 
@@ -269,7 +296,7 @@ func exitErrorString(code int, sig string) string {
 }
 
 // Version 是库的语义化版本，CLI 与 Python 客户端据此做兼容判断。
-const Version = "1.0.0"
+const Version = "1.3.0-dev"
 
 // KernelStatus 是 Kernel 的状态快照。
 type KernelStatus struct {

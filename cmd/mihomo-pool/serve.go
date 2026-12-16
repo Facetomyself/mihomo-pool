@@ -70,6 +70,13 @@ func runServe(argv []string) int {
 		return fail(err.Error(), nil)
 	}
 
+	subURL, err = resolveSubscription(subURL, cf.subFile)
+	if err != nil {
+		return fail(err.Error(), nil)
+	}
+	if workers <= 0 || workers > 65536 || maxInflight < 0 || maxInflight > 1048576 {
+		return fail("invalid worker or inflight limit", nil)
+	}
 	if !noKernel {
 		nodes, perr := loadNodes(ctx, subURL, nodesFile, mihomopool.ParseOptions{
 			KeepInfoNodes:  keepInfo,
@@ -92,6 +99,7 @@ func runServe(argv []string) int {
 		}()
 	} else {
 		// 外部内核：直接连控制面同步节点，不启动进程
+		defer stopPool(pool)
 		if err := pool.Attach(ctx); err != nil {
 			return fail("连接外部内核失败: "+err.Error(), nil)
 		}
@@ -322,6 +330,7 @@ func (s *server) handle(ctx context.Context, msg *requestMsg) bool {
 			"state": string(st.State), "pid": st.PID, "version": st.Version,
 			"nodes": st.Nodes, "healthy": st.Healthy, "ports": st.Ports,
 			"strategy": string(st.Strategy), "config": st.Config,
+			"generation": st.Generation, "measured": st.Measured, "untested": st.Untested, "stale": st.Stale, "failed": st.Failed, "last_probe": st.LastProbe,
 			"last_exit": st.LastExit, "restarts": st.Restarts,
 		}})
 		return false
@@ -353,7 +362,7 @@ func (s *server) handle(ctx context.Context, msg *requestMsg) bool {
 		detail := make([]map[string]any, 0, len(h.Detail))
 		for _, d := range h.Detail {
 			detail = append(detail, map[string]any{
-				"node": d.Node, "delay_ms": d.DelayMS, "ok": d.OK, "error": d.Error,
+				"node": d.Node, "delay_ms": d.DelayMS, "kind": d.Kind, "applied": d.Applied, "ok": d.OK, "error": d.Error,
 			})
 		}
 		s.send(&responseMsg{ID: msg.ID, Op: "health", Kind: "ack", OK: true, Data: map[string]any{
@@ -367,6 +376,8 @@ func (s *server) handle(ctx context.Context, msg *requestMsg) bool {
 		st := s.pool.Status(ctx)
 		s.send(&responseMsg{ID: msg.ID, Op: "stats", Kind: "ack", OK: true, Data: map[string]any{
 			"workers": es.Workers, "queue": es.Queue, "inflight": es.Inflight,
+			"queue_capacity": es.QueueCapacity, "peak_inflight": es.PeakInflight, "retries": es.Retries,
+			"queue_time_ns": int64(es.QueueTime), "completed": es.Completed, "errors": es.Errors,
 			"nodes": st.Nodes, "healthy": st.Healthy,
 		}})
 		return false
