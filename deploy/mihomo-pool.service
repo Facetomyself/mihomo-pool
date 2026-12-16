@@ -7,7 +7,7 @@ StartLimitBurst=4
 [Service]
 Type=exec
 UMask=0077
-ExecStart=%h/.local/bin/mihomo-pool start -dir %h/mihomo-pool-data/state -sub-file %h/.config/mihomo-pool/subscription.url -secret-file %h/.config/mihomo-pool/controller.key -ready-file %h/.local/share/mihomo-pool/run/ready.json -log-level silent
+ExecStart=%h/.local/bin/mihomo-pool start -dir %h/mihomo-pool-data/state -sub-file %h/.config/mihomo-pool/subscription.url -secret-file %h/.config/mihomo-pool/controller.key -ready-file %h/.local/share/mihomo-pool/run/ready.json -sub-timeout 120s -sub-cache %h/mihomo-pool-data/state/accepted.json -sub-cache-ttl 6h -log-level silent
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=30

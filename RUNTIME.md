@@ -35,7 +35,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now mihomo-pool.service
 ```
 
-要在退出登录后运行，向主机管理员确认该用户已启用 lingering。`Type=exec` 只证明程序已经执行。等 `mp status` 成功、`state=running` 且 `ports` 与预期一致，再接业务。服务默认不将含节点名称的 stdout 或内核 stderr 写入日志。拉取在启动时进行，非定时刷新；排障时先检查路径、权限、用户单元启动结果、端口占用与控制口响应。不要在终端打印 URL 或整份配置。
+要在退出登录后运行，向主机管理员确认该用户已启用 lingering。`Type=exec` 只证明程序已经执行。等 `mp status` 成功、`state=running` 且 `ports` 与预期一致，再接业务。服务默认不将含节点名称的 stdout 或内核 stderr 写入日志。拉取在启动时进行，非定时刷新。模板把 `-sub-timeout` 从默认 25s 调为 120s。启用 `-sub-cache` 后，仅在拉取超时且来源一致时可用 6 小时内已通过内核及路由校验的节点快照；过期、HTTP 错误、账号提示、空订阅和解析失败不回退。快照含节点凭据，必须 0600；切换订阅来源前先归档旧快照，使用新路径。`cache_used` 在启动 JSON 中指明是否回退。排障时先检查路径、权限、用户单元启动结果、端口占用与控制口响应。不要在终端打印 URL 或整份配置。
 
 ## 2. 调用、并发和健康
 

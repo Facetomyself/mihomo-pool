@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -32,6 +33,9 @@ func runStart(argv []string) int {
 		workers   int
 		perNode   int
 	)
+	fetchTimeout := fs.Duration("sub-timeout", 25*time.Second, "subscription fetch deadline")
+	cache := fs.String("sub-cache", "", "optional private cache for timeout recovery")
+	cacheTTL := fs.Duration("sub-cache-ttl", 6*time.Hour, "maximum age of previously accepted nodes")
 	fs.StringVar(&subURL, "sub", "", "订阅地址，启动时拉取并生成节点")
 	fs.StringVar(&nodesFile, "nodes", "", "节点 JSON 文件")
 	fs.Var(&providers, "provider", "订阅交给内核对拉，格式 name=url[|interval]，可重复")
@@ -55,14 +59,22 @@ func runStart(argv []string) int {
 	if err != nil {
 		return fail(err.Error(), nil)
 	}
-	var report any
+	var report mihomopool.ParseReport
+	var cacheUsed bool
+	if *fetchTimeout <= 0 || *cacheTTL <= 0 || (*cache != "" && (subURL == "" || cf.subFile == "")) {
+		return fail("invalid subscription cache or timeout settings", nil)
+	}
 	var nodes []mihomopool.NodeSpec
 	var nerr error
 	if subURL != "" {
 		if nodesFile != "" {
 			return fail("choose one node source", nil)
 		}
-		nodes, report, nerr = mihomopool.FetchSubscriptionWithReport(ctx, subURL, mihomopool.FetchOptions{})
+		nodes, report, nerr = mihomopool.FetchSubscriptionWithReport(ctx, subURL, mihomopool.FetchOptions{Timeout: *fetchTimeout})
+		if *cache != "" && ctx.Err() == nil && errors.Is(nerr, context.DeadlineExceeded) {
+			nodes, report, nerr = readAccepted(*cache, subURL, *cacheTTL)
+			cacheUsed = nerr == nil
+		}
 	} else {
 		nodes, nerr = loadNodes(ctx, "", nodesFile, mihomopool.ParseOptions{})
 	}
@@ -80,6 +92,12 @@ func runStart(argv []string) int {
 		return fail("启动内核失败: "+err.Error(), map[string]any{
 			"hint": "检查 -bin 指向的 mihomo、-base 起的端口是否空闲",
 		})
+	}
+	if *cache != "" && !cacheUsed {
+		if err := saveAccepted(*cache, subURL, nodes, report); err != nil {
+			stopPool(pool)
+			return fail("could not persist accepted subscription", nil)
+		}
 	}
 	if err := pool.SetStrategy(mihomopool.Strategy(strategy)); err != nil {
 		return fail(err.Error(), nil)
@@ -102,15 +120,15 @@ func runStart(argv []string) int {
 		"ok":           true,
 		"generation":   st.Generation,
 		"kind":         "ready",
-		"subscription": report,
-		"pid":          os.Getpid(),
-		"kernel_pid":   st.PID,
-		"version":      st.Version,
-		"state":        string(st.State),
-		"nodes":        st.Nodes,
-		"ports":        ports,
-		"node_ports":   nodePorts,
-		"protocol":     protocolVersion,
+		"subscription": report, "cache_used": cacheUsed,
+		"pid":        os.Getpid(),
+		"kernel_pid": st.PID,
+		"version":    st.Version,
+		"state":      string(st.State),
+		"nodes":      st.Nodes,
+		"ports":      ports,
+		"node_ports": nodePorts,
+		"protocol":   protocolVersion,
 	}
 	emit(ready)
 
